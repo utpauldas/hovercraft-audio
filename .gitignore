@@ -1,0 +1,11 @@
+# This PC's state for the dev switch (copies of app settings, router log, routes).
+.dev-state/
+
+# Build output.
+build/
+
+# Build tools and downloads, fetched by dev\fetch.ps1, never kept in git.
+.tools/
+third_party/downloads/
+build-release/
+dist/

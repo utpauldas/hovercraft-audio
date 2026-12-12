@@ -1,0 +1,3 @@
+#define AR_FILE_DESC "Hovercraft Audio (window)"
+#define AR_FILE_NAME "hovercraft_audio_gui.exe"
+#include "app.rc"

@@ -1,0 +1,6 @@
+LIBRARY hovercraft_audio_driver
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
+    DllRegisterServer PRIVATE
+    DllUnregisterServer PRIVATE

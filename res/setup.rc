@@ -1,0 +1,5 @@
+#define AR_FILE_DESC "Hovercraft Audio setup"
+#define AR_FILE_NAME "hovercraft_audio_setup.exe"
+#include "app.rc"
+
+1 24 "setup.manifest"

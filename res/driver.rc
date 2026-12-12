@@ -1,0 +1,7 @@
+// The driver's version in its Properties (it had none up to 0.3.7: an app that
+// still held an old driver could not be told apart, owner 2026-12-12).
+#define AR_FILE_DESC "Hovercraft Audio (ASIO driver)"
+#define AR_FILE_NAME "hovercraft_audio_driver.dll"
+#define AR_FILE_TYPE VFT_DLL
+#define AR_NO_ICON
+#include "app.rc"

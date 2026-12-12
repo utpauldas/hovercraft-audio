@@ -1,0 +1,1019 @@
+// Hovercraft Audio - the window's logic that needs no screen: cables from the
+// routes and routes from cables, presets on disk, when to read the router.
+// Copyright (C) 2026 Samz Paul. Licensed under the GNU GPL version 3.
+//
+// Kept apart from gui.cpp (which draws with Dear ImGui) so the unit tests can
+// check it: every bug fixed here has a test in src/tests/gui_logic_tests.inc
+// (review, 2026-12-12).
+#pragma once
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "routes.h"
+
+namespace ar::gui {
+
+inline std::string Utf8(const std::wstring& w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+inline std::wstring Wide(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
+    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+    return w;
+}
+
+// One field of a router line: key=value, or key="value with spaces".
+inline std::string Field(const std::string& line, const std::string& key) {
+    const std::string k = " " + key + "=";
+    size_t p = (" " + line).find(k);
+    if (p == std::string::npos) return {};
+    p += k.size() - 1;
+    if (p < line.size() && line[p] == '"') {
+        const size_t e = line.find('"', p + 1);
+        return line.substr(p + 1, e == std::string::npos ? std::string::npos : e - p - 1);
+    }
+    const size_t e = line.find(' ', p);
+    return line.substr(p, e == std::string::npos ? std::string::npos : e - p);
+}
+
+inline long Num(const std::string& line, const std::string& key) { return std::atol(Field(line, key).c_str()); }
+
+inline std::string Lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Boxes, ports and cables
+
+// A box as the logic sees it (gui.cpp's Box adds its title and place). "dev:in"
+// is the device's inputs (it sends), "dev:out" its outputs (it receives),
+// "sound:<program>" an app's own sound from Windows (it sends, two channels),
+// any other an app on the driver: it sends from its outputs and receives into
+// its inputs.
+struct Node {
+    std::string key;
+    std::string app;  // the name the router knows the app by (empty for the device; the program for a sound box)
+    bool devIn = false, devOut = false;
+    bool sound = false;            // an app's own sound from Windows ("sound:<program>" in routes)
+    int slot = -1;                 // the app's slot in the router (the sound box's number for a sound box); -1 for the device
+    std::vector<int> inCh, outCh;  // channels shown on the left (receive) and right (send), 0-based
+};
+
+struct PortRef {
+    std::string box;
+    bool send = false;  // right side: an output that sends
+    int ch = 0;         // 0-based
+    bool operator<(const PortRef& o) const { return std::tie(box, send, ch) < std::tie(o.box, o.send, o.ch); }
+    bool operator==(const PortRef& o) const { return box == o.box && send == o.send && ch == o.ch; }
+};
+
+using PortPair = std::pair<PortRef, PortRef>;  // (send side, receive side)
+
+struct Cable {
+    int route = -1;  // which route makes it
+    PortRef from;    // send side
+    PortRef to;      // receive side
+};
+
+inline const std::vector<int>& Chans(const Node& b, bool send) { return send ? b.outCh : b.inCh; }
+
+inline int RowOf(const Node& b, bool send, int ch) {
+    const auto& v = Chans(b, send);
+    const auto it = std::find(v.begin(), v.end(), ch);
+    return it == v.end() ? -1 : static_cast<int>(it - v.begin());
+}
+
+template <class B>
+const B* FindBox(const std::vector<B>& boxes, const std::string& key) {
+    for (const B& b : boxes)
+        if (b.key == key) return &b;
+    return nullptr;
+}
+
+// An app's own sound ("sound:chrome") is only ever its own box, by the
+// program's name as the router compares it: an app on the driver called
+// "chrome" never gets its cables, and "*" never takes the sound boxes in, as
+// in the router's plan.
+inline bool SpecMatches(const ar::PortSpec& spec, const Node& b) {
+    if (spec.device) return spec.output ? b.devOut : b.devIn;
+    if (spec.sound || b.sound) return spec.sound && b.sound && Lower(spec.app) == Lower(b.app);
+    return !b.devIn && !b.devOut && ar::MatchApp(spec.app, b.app);
+}
+
+// Two boxes the router tells apart by name only: two copies of one program on
+// the driver. A sound box is never one of them with an app (same name or not).
+inline bool SameToRouter(const Node& a, const Node& b) {
+    return !a.app.empty() && a.sound == b.sound && a.app == b.app;
+}
+
+inline bool IsWild(const ar::Route& r) {
+    return r.src.app.find('*') != std::string::npos || r.dst.app.find('*') != std::string::npos;
+}
+
+// Box keys for the apps, in the order the router lists them: "app:<name>",
+// and "app:<name>#2" for a second copy of the same program. Keyed by name
+// alone, two copies shared one box: drawn on top of each other, every cable
+// listed twice, and a disconnect then wrote overlapping routes that played
+// channels twice (review, 2026-12-12). The first copy keeps the plain key, so
+// its box stays where it was put last time.
+struct AppKey {
+    std::string key;
+    int copy = 1;
+};
+
+inline std::vector<AppKey> AppKeys(const std::vector<std::string>& names) {
+    std::vector<AppKey> out;
+    std::map<std::string, int> seen;
+    for (const std::string& n : names) {
+        const int copy = ++seen[n];
+        out.push_back({"app:" + n + (copy > 1 ? "#" + std::to_string(copy) : std::string()), copy});
+    }
+    return out;
+}
+
+// Calls f(sendBox, receiveBox) for every pair of boxes a route joins. "*"
+// never feeds an app to itself; like the router, "itself" is the same slot, so
+// two copies of one program do feed each other (review, 2026-12-12: the
+// window compared names and showed no cable where the router played one). A
+// sound box's number is not an app's slot: "sound:chrome/out/1-2 -> */in/1-2"
+// feeds the app in slot 0 too.
+template <class B, class F>
+void ForBoxPairs(const ar::Route& r, const std::vector<B>& boxes, F&& f) {
+    const bool wild = IsWild(r);
+    for (const Node& sb : boxes) {
+        if (!SpecMatches(r.src, sb) || sb.devOut) continue;
+        for (const Node& db : boxes) {
+            if (!SpecMatches(r.dst, db) || db.devIn || db.sound) continue;
+            if (wild && !sb.sound && sb.slot >= 0 && sb.slot == db.slot) continue;
+            f(sb, db);
+        }
+    }
+}
+
+// The cables every route makes for the boxes there are now (only between
+// channels the boxes show).
+template <class B>
+std::vector<Cable> Resolve(const std::vector<ar::Route>& routes, const std::vector<B>& boxes) {
+    std::vector<Cable> out;
+    std::vector<std::pair<int, int>> pairs;
+    for (size_t i = 0; i < routes.size(); ++i) {
+        ar::RoutePairs(routes[i], pairs);
+        ForBoxPairs(routes[i], boxes, [&](const Node& sb, const Node& db) {
+            for (const auto& [a, b] : pairs) {
+                if (RowOf(sb, true, a) < 0 || RowOf(db, false, b) < 0) continue;
+                out.push_back({static_cast<int>(i), {sb.key, true, a}, {db.key, false, b}});
+            }
+        });
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Routes from channel pairs
+
+// The route side for a box: dev/in, <app>/out or sound:<program>/out when it
+// sends, dev/out or <app>/in when it receives (channels still to be set). A
+// sound box stays sound:<program>: made into a plain "<program>/out" it would
+// have been a route from an app on the driver of that name.
+inline ar::PortSpec SideOf(const Node& b, bool send) {
+    ar::PortSpec p;
+    p.device = b.devIn || b.devOut;
+    p.sound = !p.device && b.sound;
+    p.app = p.device ? std::string() : b.app;
+    p.output = p.device ? !send : send;
+    return p;
+}
+
+// What the router tells a side by: routes know apps by name (in any case),
+// so two copies of one program are one side to them; an app's own sound is
+// another side than an app on the driver with the same name.
+inline std::string SideKey(const Node& b, bool send) {
+    const ar::PortSpec p = SideOf(b, send);
+    const std::string app = p.device ? std::string("dev") : (p.sound ? "sound:" : "") + Lower(p.app);
+    return app + (p.output ? "/out" : "/in");
+}
+
+// Channel pairs (send, receive; 0-based) joined into runs a route can hold:
+// one to one (1-4 -> 3-6), one fanned out (1 -> 1-4) or summed (1-4 -> 1).
+struct Run {
+    int s0, s1, d0, d1;  // 0-based, inclusive
+};
+
+inline std::vector<Run> JoinRuns(std::vector<std::pair<int, int>> pairs) {
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    std::vector<Run> runs;
+    size_t i = 0;
+    while (i < pairs.size()) {
+        Run run{pairs[i].first, pairs[i].first, pairs[i].second, pairs[i].second};
+        size_t j = i + 1;
+        int ds = 0, dd = 0;  // the run's step, from its second pair
+        if (j < pairs.size()) {
+            const int a = pairs[j].first - run.s1, b = pairs[j].second - run.d1;
+            if ((a == 1 && b == 1) || (a == 0 && b == 1) || (a == 1 && b == 0)) ds = a, dd = b;
+        }
+        if (ds || dd) {
+            while (j < pairs.size() && pairs[j].first == run.s1 + ds && pairs[j].second == run.d1 + dd) {
+                run.s1 += ds;
+                run.d1 += dd;
+                ++j;
+            }
+        }
+        runs.push_back(run);
+        i = j;
+    }
+    return runs;
+}
+
+// Routes between two sides for a set of channel pairs, all at one level.
+inline std::vector<ar::Route> RoutesFromPairs(const ar::PortSpec& src, const ar::PortSpec& dst,
+                                              const std::vector<std::pair<int, int>>& pairs, float gainDb) {
+    std::vector<ar::Route> out;
+    for (const Run& run : JoinRuns(pairs)) {
+        ar::Route r;
+        r.src = src;
+        r.dst = dst;
+        r.src.first = run.s0 + 1;
+        r.src.last = run.s1 + 1;
+        r.dst.first = run.d0 + 1;
+        r.dst.last = run.d1 + 1;
+        r.gainDb = gainDb;
+        out.push_back(r);
+    }
+    return out;
+}
+
+// Routes for a set of (send, receive) port pairs, runs of channels joined.
+// Pairs that are one to the router (two copies of one program) give one route,
+// never two that overlap and play twice (review, 2026-12-12).
+template <class B>
+std::vector<ar::Route> RoutesFor(const std::vector<B>& boxes, const std::vector<PortPair>& pairs, float gainDb) {
+    struct Group {
+        const Node* src = nullptr;
+        const Node* dst = nullptr;
+        std::vector<std::pair<int, int>> chans;
+    };
+    std::map<std::pair<std::string, std::string>, Group> groups;
+    for (const auto& [from, to] : pairs) {
+        const B* sb = FindBox(boxes, from.box);
+        const B* db = FindBox(boxes, to.box);
+        if (!sb || !db) continue;
+        Group& g = groups[{SideKey(*sb, true), SideKey(*db, false)}];
+        if (!g.src) g.src = sb, g.dst = db;
+        g.chans.push_back({from.ch, to.ch});
+    }
+    std::vector<ar::Route> out;
+    for (const auto& [key, g] : groups)
+        for (const ar::Route& r : RoutesFromPairs(SideOf(*g.src, true), SideOf(*g.dst, false), g.chans, gainDb)) out.push_back(r);
+    return out;
+}
+
+// Every cable drawn between the same two ports as one of `chosen` (two routes
+// that overlap draw one cable twice): taking it out takes out both.
+inline std::vector<Cable> SameCables(const std::vector<Cable>& all, const std::vector<Cable>& chosen) {
+    std::vector<Cable> out;
+    for (const Cable& c : all)
+        for (const Cable& x : chosen)
+            if (c.from == x.from && c.to == x.to) {
+                out.push_back(c);
+                break;
+            }
+    for (const Cable& x : chosen) {  // (one no longer drawn still names its route)
+        bool there = false;
+        for (const Cable& c : out) there = there || (c.route == x.route && c.from == x.from && c.to == x.to);
+        if (!there) out.push_back(x);
+    }
+    return out;
+}
+
+// The routes with some cables taken out.
+struct Cut {
+    std::vector<ar::Route> routes;
+    bool pinned = false;  // a route for several apps kept a taken-out channel for the others, as routes of their own
+    bool shared = false;  // a cable of a program open twice: both copies lose it (routes know apps by name)
+    // Routes with a '*' that lost channel pairs: apps that open later no
+    // longer get them; only the apps open now keep them, as routes of their
+    // own. The message said "the other apps keep it" (1.0.0 bug round, 2026-12-13).
+    struct Narrowed {
+        std::string route;                      // the route as it was
+        std::vector<std::pair<int, int>> pairs;  // the pairs it lost (send, receive; 0-based)
+    };
+    std::vector<Narrowed> narrowed;
+};
+
+// Only the taken-out channel pairs leave a route: it keeps its other channels
+// (also those an app has not switched on, or the device does not have now),
+// its own app pattern ("Ableton Live*", "*") and its level; a range is split
+// where a pair left from its middle. Before, a touched route was made again
+// from the cables shown at that moment, under the app's exact name, and lost
+// the rest (review, 2026-12-12). When a route joins several apps, the other
+// apps open now keep a taken-out pair through routes of their own.
+template <class B>
+Cut WithoutCables(const std::vector<B>& boxes, const std::vector<ar::Route>& routes, const std::vector<Cable>& remove) {
+    Cut out;
+    std::vector<std::pair<int, int>> pairs;
+    for (size_t i = 0; i < routes.size(); ++i) {
+        const ar::Route& r = routes[i];
+        std::set<std::pair<int, int>> cutPairs;
+        std::set<std::tuple<std::string, int, std::string, int>> cutSides;  // as the router tells them apart
+        for (const Cable& c : remove) {
+            if (c.route != static_cast<int>(i)) continue;
+            const B* sb = FindBox(boxes, c.from.box);
+            const B* db = FindBox(boxes, c.to.box);
+            if (!sb || !db) continue;
+            cutPairs.insert({c.from.ch, c.to.ch});
+            cutSides.insert({SideKey(*sb, true), c.from.ch, SideKey(*db, false), c.to.ch});
+            for (const Node& o : boxes)
+                if (o.key != sb->key && o.key != db->key && (SameToRouter(o, *sb) || SameToRouter(o, *db)))
+                    out.shared = true;
+        }
+        if (cutPairs.empty()) {
+            out.routes.push_back(r);
+            continue;
+        }
+        ar::RoutePairs(r, pairs);
+        std::vector<std::pair<int, int>> keep;
+        for (const auto& p : pairs)
+            if (!cutPairs.count(p)) keep.push_back(p);
+        for (const ar::Route& k : RoutesFromPairs(r.src, r.dst, keep, r.gainDb)) out.routes.push_back(k);
+        if (IsWild(r)) out.narrowed.push_back({r.text(), std::vector<std::pair<int, int>>(cutPairs.begin(), cutPairs.end())});
+
+        struct Group {
+            const Node* src = nullptr;
+            const Node* dst = nullptr;
+            std::vector<std::pair<int, int>> chans;
+        };
+        std::map<std::pair<std::string, std::string>, Group> pinned;
+        ForBoxPairs(r, boxes, [&](const Node& sb, const Node& db) {
+            // (Never a route from a program to the same name: without the '*'
+            // it would feed each copy to itself. An app's own sound into an
+            // app on the driver of that name is no such loop.)
+            if (IsWild(r) && !sb.sound && !sb.app.empty() && ar::MatchApp(sb.app, db.app)) return;
+            const std::string s = SideKey(sb, true), d = SideKey(db, false);
+            for (const auto& p : pairs) {
+                if (!cutPairs.count(p) || cutSides.count({s, p.first, d, p.second})) continue;
+                Group& g = pinned[{s, d}];
+                if (!g.src) g.src = &sb, g.dst = &db;
+                g.chans.push_back(p);
+            }
+        });
+        for (const auto& [key, g] : pinned) {
+            for (const ar::Route& k : RoutesFromPairs(SideOf(*g.src, true), SideOf(*g.dst, false), g.chans, r.gainDb))
+                out.routes.push_back(k);
+            out.pinned = true;
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// What a change of cables says (1.0.0 bug round, 2026-12-13)
+
+// "1", "5→7": a channel pair of a route, 1-based.
+inline std::string PairText(const std::pair<int, int>& p) {
+    return p.first == p.second ? std::to_string(p.first + 1)
+                               : std::to_string(p.first + 1) + "\xE2\x86\x92" + std::to_string(p.second + 1);
+}
+
+// Taking a cable out of a route with a '*' takes that channel from every app
+// the route will match later too: said, instead of "the other apps on that
+// route keep it" (they keep it only while they are open).
+inline std::string DisconnectMessage(size_t cables, const Cut& cut) {
+    std::string m = "Disconnected " + std::to_string(cables) + (cables == 1 ? " cable." : " cables.");
+    if (cut.pinned) m += " The other apps open now keep those channels, as routes of their own.";
+    for (size_t i = 0; i < cut.narrowed.size() && i < 2; ++i) {
+        const Cut::Narrowed& n = cut.narrowed[i];
+        std::string list;
+        for (size_t k = 0; k < n.pairs.size() && k < 4; ++k) list += (k ? ", " : "") + PairText(n.pairs[k]);
+        if (n.pairs.size() > 4) list += " and " + std::to_string(n.pairs.size() - 4) + " more";
+        m += " Apps that open later no longer get channel" + std::string(n.pairs.size() == 1 ? " " : "s ") + list + " from " +
+             n.route + ".";
+    }
+    if (cut.narrowed.size() > 2)
+        m += " The same goes for " + std::to_string(cut.narrowed.size() - 2) + " more route" +
+             (cut.narrowed.size() == 3 ? "" : "s") + " with a *.";
+    if (cut.shared) m += " Two copies of one program share their cables.";
+    return m;
+}
+
+// Whether a box of these pairs has a twin: a program open twice is one name
+// to the routes, so both copies get the cable (Connect said "1 cable").
+template <class B>
+bool PairsShared(const std::vector<B>& boxes, const std::vector<PortPair>& pairs) {
+    for (const auto& [from, to] : pairs)
+        for (const std::string* key : {&from.box, &to.box}) {
+            const B* b = FindBox(boxes, *key);
+            if (!b) continue;
+            for (const Node& o : boxes)
+                if (o.key != b->key && SameToRouter(o, *b)) return true;
+        }
+    return false;
+}
+
+inline std::string ConnectMessage(size_t made, size_t asked, bool shared) {
+    std::string m = made == asked ? "Connected " + std::to_string(made) + (made == 1 ? " cable." : " cables.")
+                                  : "Connected " + std::to_string(made) + " of " + std::to_string(asked) + " cables.";
+    if (shared && made) m += " Two copies of one program share their cables.";
+    return m;
+}
+
+// The level slider's tooltip: a route with a '*' is the level for every app
+// it matches, now and later (it said "the level of this cable").
+inline std::string LevelTip(const ar::Route& r, int cables) {
+    std::string t;
+    if (IsWild(r)) t = "The level of this route, for every app it matches (also apps that open later):\n" + r.text();
+    else if (cables > 1) t = "The level of this cable's route; it sets all " + std::to_string(cables) + " cables of the route.";
+    else t = "The level of this cable.";
+    return t + "\nCtrl+click to type a number.";
+}
+
+// ---------------------------------------------------------------------------
+// Where boxes go
+
+// Where app boxes never moved by hand go: a grid that wraps after `columns`,
+// from column `firstColumn` on, each row as tall as its tallest box. They all
+// went in one row, and with many apps Center could not fit them (1.0.0 bug
+// round, 2026-12-13). Up to `columns` apps it is the one row of before.
+struct GridSpot {
+    float x = 0.0f, y = 0.0f;
+};
+
+inline std::vector<GridSpot> AppGrid(const std::vector<float>& heights, int firstColumn, int columns, float columnW, float top,
+                                     float gapY) {
+    std::vector<GridSpot> out;
+    if (columns < 1) columns = 1;
+    float rowY = top, rowH = 0.0f;
+    for (size_t i = 0; i < heights.size(); ++i) {
+        const int c = static_cast<int>(i % static_cast<size_t>(columns));
+        if (c == 0 && i > 0) {
+            rowY += rowH + gapY;
+            rowH = 0.0f;
+        }
+        out.push_back({(firstColumn + c) * columnW, rowY});
+        rowH = std::max(rowH, heights[i]);
+    }
+    return out;
+}
+
+// The columns the apps take (the device's outputs go in the next one).
+inline int GridColumnsUsed(size_t apps, int columns) { return static_cast<int>(std::min<size_t>(apps, static_cast<size_t>(columns))); }
+
+// The view's zoom: the wheel and Zoom In/Out stay within these. Center may go
+// as low as what fits every box (it stopped at 0.3 and could not fit many
+// apps), never above 1.5 (1.0.0 bug round, 2026-12-13).
+constexpr float kZoomMin = 0.1f, kZoomMax = 2.5f, kFitZoomMax = 1.5f;
+
+inline float FitZoom(float canvasW, float canvasH, float worldW, float worldH, float dpi) {
+    return std::clamp(std::min(canvasW / (worldW * dpi), canvasH / (worldH * dpi)), kZoomMin, kFitZoomMax);
+}
+
+// ---------------------------------------------------------------------------
+// Choosing
+
+// Every cable between two boxes, both ways (Disconnect with two boxes chosen;
+// it took out only 1-1, 2-2..., review 2026-12-12).
+inline std::vector<Cable> CablesBetween(const std::vector<Cable>& cables, const std::string& a, const std::string& b) {
+    std::vector<Cable> out;
+    for (const Cable& c : cables)
+        if ((c.from.box == a && c.to.box == b) || (c.from.box == b && c.to.box == a)) out.push_back(c);
+    return out;
+}
+
+// Connect with two boxes chosen: the first one's outputs into the second
+// one's inputs, channel by channel; `pairs` gets those not made yet. Cables
+// from the first to the second that run another way already are left alone:
+// 1-1, 2-2 was added on top of them (review, 2026-12-12).
+enum class BoxPlan { None, Some, Already, OtherWay };
+
+template <class B>
+BoxPlan PlanBoxes(const B& a, const B& b, const std::vector<Cable>& cables, std::vector<PortPair>& pairs) {
+    pairs.clear();
+    std::vector<PortPair> plan;
+    for (size_t i = 0; i < std::min(a.outCh.size(), b.inCh.size()); ++i)
+        plan.push_back({{a.key, true, a.outCh[i]}, {b.key, false, b.inCh[i]}});
+    if (plan.empty()) return BoxPlan::None;
+    auto planned = [&](const Cable& c) {
+        for (const PortPair& p : plan)
+            if (p.first == c.from && p.second == c.to) return true;
+        return false;
+    };
+    for (const Cable& c : cables)
+        if (c.from.box == a.key && c.to.box == b.key && !planned(c)) return BoxPlan::OtherWay;
+    for (const PortPair& p : plan) {
+        bool made = false;
+        for (const Cable& c : cables) made = made || (c.from == p.first && c.to == p.second);
+        if (!made) pairs.push_back(p);
+    }
+    return pairs.empty() ? BoxPlan::Already : BoxPlan::Some;
+}
+
+// How many of the pairs asked for are cables now ("Connected N cables" said
+// what was asked, not what was made: review, 2026-12-12).
+inline size_t CountMade(const std::vector<PortPair>& pairs, const std::vector<Cable>& cables) {
+    size_t n = 0;
+    for (const PortPair& p : pairs)
+        for (const Cable& c : cables)
+            if (c.from == p.first && c.to == p.second) {
+                ++n;
+                break;
+            }
+    return n;
+}
+
+// Chosen ports and boxes of apps that left (or channels switched off) are
+// chosen no more: Connect and Disconnect acted on them (review, 2026-12-12).
+template <class B>
+void PrunePicks(const std::vector<B>& boxes, std::set<PortRef>& picked, std::vector<std::string>& pickedBoxes) {
+    for (auto it = picked.begin(); it != picked.end();) {
+        const B* b = FindBox(boxes, it->box);
+        if (!b || RowOf(*b, it->send, it->ch) < 0) it = picked.erase(it);
+        else ++it;
+    }
+    pickedBoxes.erase(std::remove_if(pickedBoxes.begin(), pickedBoxes.end(),
+                                     [&](const std::string& k) { return !FindBox(boxes, k); }),
+                      pickedBoxes.end());
+}
+
+// ---------------------------------------------------------------------------
+// Talking to the router
+
+// The routes from the router's "routes" reply ("1: <route>" lines, or "(no
+// routes)"). False when no answer came: the window keeps the routes it has
+// (review, 2026-12-12: one lost answer emptied the list, and a level or a
+// disconnect made then would have written that empty list back).
+inline bool RoutesFromReply(const std::string& reply, std::vector<ar::Route>& routes) {
+    if (reply.empty() || reply.rfind("error", 0) == 0) return false;
+    std::istringstream in(reply);
+    std::string line, text;
+    while (std::getline(in, line)) {
+        const size_t colon = line.find(": ");
+        if (colon != std::string::npos && std::isdigit(static_cast<unsigned char>(line[0])))
+            text += line.substr(colon + 2) + "\n";
+    }
+    std::vector<std::string> errors;
+    routes = ar::ParseRoutes(text, errors);
+    return true;
+}
+
+// The router's log numbers its lines from 1 again when another router runs
+// (turned off and on, updated, or after a crash). The window kept asking for
+// lines after the old number and missed the new router's (review, 2026-12-12).
+inline bool NewRouterRun(unsigned long seenPid, unsigned long pid) { return seenPid && pid && pid != seenPid; }
+
+// A warning or problem in the router's log is new on the Log tab unless the
+// tab is open, or it was already there when the tab was last looked at: the
+// same router run (its pid) at or below the line seen then. The window kept
+// that only while it was open, so on every opening old lines lit the tab again
+// (owner, 2026-12-12); a router run never seen (restarted, updated, crashed
+// while the window was closed) still shows all of its own.
+inline bool LogLineIsNew(int level, bool logOpen, unsigned long pid, unsigned long long seq, unsigned long seenPid,
+                         unsigned long long seenSeq) {
+    if (level < 1 || logOpen) return false;
+    return !(pid && pid == seenPid && seq <= seenSeq);
+}
+
+// "log none <newest>" with a newest number below the one already read.
+inline bool LogNumbersBelow(const std::string& reply, unsigned long long logSeq) {
+    if (reply.rfind("log none ", 0) != 0) return false;
+    return std::strtoull(reply.c_str() + 9, nullptr, 10) < logSeq;
+}
+
+// When to read the router again: every 150 ms while it runs, every 500 ms
+// while it is off or starting (or the window is hidden); never in the middle
+// of a drag on the cables or of the level slider. Only those: any field with
+// the keyboard (the preset's name) blocked every read, even the router
+// starting (review, 2026-12-12).
+inline bool RefreshDue(unsigned long long now, unsigned long long last, bool fast, bool dragging, bool levelEditing) {
+    if (dragging || levelEditing) return false;
+    return now - last >= (fast ? 150u : 500u);
+}
+
+// The level a cable may have: what the slider shows, rounded to 0.1 dB. A
+// typed +20 went to the router, which refused it unseen (review, 2026-12-12).
+constexpr float kLevelMin = -60.0f, kLevelMax = 12.0f;
+
+inline float LevelToSend(float db) { return std::clamp(std::round(db * 10.0f) / 10.0f, kLevelMin, kLevelMax); }
+
+// The router's words on one line, without "error" in front.
+inline std::string Refusal(std::string r) {
+    while (!r.empty() && (r.back() == '\n' || r.back() == '\r')) r.pop_back();
+    if (r.rfind("error", 0) == 0) r.erase(0, 5);
+    while (!r.empty() && r.front() == ' ') r.erase(0, 1);
+    return r;
+}
+
+// "<what>: <the router's words>", or that it did not answer only when nothing
+// came back. "Update: error ..." with a line break, "Start with Windows: error
+// cannot write autostart.txt" were shown raw (1.0.0 bug round, 2026-12-13).
+inline std::string ReplyProblem(const std::string& what, const std::string& reply) {
+    return what + ": " + (reply.empty() ? std::string("Hovercraft Audio did not answer.") : Refusal(reply));
+}
+
+// Turning off refused: "did not answer: " with nothing after it, or "did not
+// answer: error ..." (1.0.0 bug round, 2026-12-13).
+inline std::string TurnOffProblem(const std::string& reply) {
+    return reply.empty() ? std::string("Hovercraft Audio did not answer: it is still on.")
+                         : "Hovercraft Audio did not turn off: " + Refusal(reply);
+}
+
+// hovercraft_audio.exe could not be started: Windows' own reason (it always
+// said "missing"), and the likely cause when the file is gone or refused
+// (1.0.0 bug round, 2026-12-13).
+inline std::string StartFailedMessage(unsigned long err, std::string windowsText) {
+    while (!windowsText.empty() && (windowsText.back() == '\n' || windowsText.back() == '\r' || windowsText.back() == ' ' ||
+                                    windowsText.back() == '.'))
+        windowsText.pop_back();
+    const bool missing = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    const bool blocked = err == ERROR_ACCESS_DENIED || err == 225 /*ERROR_VIRUS_INFECTED*/ ||
+                         err == 226 /*ERROR_VIRUS_DELETED*/ || err == 1260 /*ERROR_ACCESS_DISABLED_BY_POLICY*/;
+    std::string m = std::string("Hovercraft Audio could not be started: ") +
+                    (missing ? "hovercraft_audio.exe is missing next to this window's program"
+                             : "Windows did not start hovercraft_audio.exe") +
+                    " (Windows error " + std::to_string(err) + (windowsText.empty() ? "" : ": " + windowsText) + ").";
+    if (missing || blocked) m += " An antivirus may have removed or blocked it: run the setup again.";
+    return m;
+}
+
+// The message line under the cables, numbered each time something is said
+// (the same words again too). Whatever was chosen, a cable or several or a
+// sound box, took that line, and what was said meanwhile (a preset refused, a
+// save, a device change) went unseen: said since the choice was made, it is
+// shown in the chosen thing's row (1.0.0 bug round, 2026-12-13).
+struct MessageLine {
+    std::string text;
+    unsigned long seq = 0;
+    MessageLine& operator=(const std::string& t) {
+        text = t;
+        ++seq;
+        return *this;
+    }
+    bool empty() const { return text.empty(); }
+    const char* c_str() const { return text.c_str(); }
+};
+
+// Whether the message was said after `seenSeq` (the number when the choice
+// was made).
+inline bool MessageIsNew(const MessageLine& m, unsigned long seenSeq) { return !m.empty() && m.seq != seenSeq; }
+
+// ---------------------------------------------------------------------------
+// Apps' own sound from Windows (Chrome, Spotify, any app that plays through
+// Windows sound): a third kind of box beside the device and the apps on the
+// driver, with two outputs, "sound:<program>/out/1-2" in routes. The program's
+// name is what the router keys it by (lower case, no ".exe"): the title Windows
+// gives ("Google Chrome") is known only while the app has sound.
+
+// The box's key: never one of the apps' ("app:<name>"), so an app on the
+// driver called "chrome" and Chrome's own sound are two boxes.
+inline std::string SoundKey(const std::string& program) { return "sound:" + program; }
+
+// A "sound slot=K name="chrome" pid=1234 state="plays"" line of "status".
+struct SoundBoxInfo {
+    int slot = -1;
+    std::string name, state;
+    unsigned long pid = 0;
+};
+
+inline bool SoundLine(const std::string& line, SoundBoxInfo& out) {
+    if (line.rfind("sound slot=", 0) != 0) return false;
+    out = SoundBoxInfo();
+    out.slot = static_cast<int>(Num(line, "slot"));
+    out.name = Field(line, "name");
+    out.pid = std::strtoul(Field(line, "pid").c_str(), nullptr, 10);
+    out.state = Field(line, "state");
+    return !out.name.empty();
+}
+
+// A "sound K out L R" line of "peaks": the box's number and its two meters.
+inline bool SoundPeaksLine(const std::string& line, int& slot, std::vector<float>& peaks) {
+    std::istringstream in(line);
+    std::string kind, number, side;
+    if (!(in >> kind >> number >> side) || kind != "sound" || side != "out") return false;
+    char* end = nullptr;
+    const long k = std::strtol(number.c_str(), &end, 10);
+    if (end == number.c_str() || *end || k < 0) return false;
+    slot = static_cast<int>(k);
+    peaks.clear();
+    float f;
+    while (in >> f) peaks.push_back(f);
+    return true;
+}
+
+// An app that has sound in Windows now: a line of "sounds".
+struct SoundApp {
+    std::string app;    // the program ("chrome")
+    std::string title;  // what Windows calls it ("Google Chrome")
+    unsigned long pid = 0;
+};
+
+// The program of a "sound app=" line: quoted (app="serato dj pro"), or as
+// routers before 1.0.0 wrote it, unquoted up to " pid=". Read up to the first
+// space, a program whose name has one (Serato DJ Pro) could not be brought in
+// (1.0.0 bug round, 2026-12-13).
+inline std::string SoundAppProgram(const std::string& line) {
+    const std::string k = "sound app=";
+    if (line.rfind(k, 0) != 0) return {};
+    if (line.size() > k.size() && line[k.size()] == '"') return Field(line, "app");
+    const size_t e = line.find(" pid=", k.size());
+    return line.substr(k.size(), e == std::string::npos ? std::string::npos : e - k.size());
+}
+
+// The apps "sounds" lists ("(no app has sound in Windows now)": none). False
+// when no answer came, or the router refused.
+inline bool SoundAppsFromReply(const std::string& reply, std::vector<SoundApp>& apps) {
+    apps.clear();
+    if (reply.empty() || reply.rfind("error", 0) == 0) return false;
+    std::istringstream in(reply);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("sound app=", 0) != 0) continue;
+        SoundApp a;
+        a.app = SoundAppProgram(line);
+        a.title = Field(line, "title");
+        a.pid = std::strtoul(Field(line, "pid").c_str(), nullptr, 10);
+        if (!a.app.empty()) apps.push_back(a);
+    }
+    return true;
+}
+
+// "Google Chrome (chrome)" in the list; "Spotify" alone when the title is
+// the program's name.
+inline std::string SoundMenuLabel(const SoundApp& a) {
+    if (a.title.empty() || Lower(a.title) == Lower(a.app)) return a.title.empty() ? a.app : a.title;
+    return a.title + " (" + a.app + ")";
+}
+
+// The app as the user knows it: Windows' title when it is known (the Volume
+// mixer lists apps by it), else the program's name with a capital.
+inline std::string SoundDisplayName(const std::string& program, const std::string& title) {
+    if (!title.empty()) return title;
+    std::string s = program;
+    if (!s.empty()) s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+    return s;
+}
+
+// The router's state for a box, in a few letters for the box itself (empty
+// while it plays) and in a sentence for its tooltip and menu.
+inline std::string SoundStateShort(const std::string& state) {
+    if (state.empty() || state == "plays") return {};
+    if (state == "waiting") return "waiting";
+    if (state == "the app is not running") return "not running";
+    if (state == "no sound device yet") return "no device yet";
+    if (state.rfind("Windows", 0) == 0 || state.rfind("this Windows", 0) == 0) return "refused";
+    return "not playing";
+}
+
+inline std::string SoundStateLong(const std::string& state) {
+    if (state.empty() || state == "plays") return "Its sound comes in.";
+    if (state == "waiting") return "Waiting for its sound.";
+    if (state == "the app is not running") return "The app is not running: its sound comes in when it is started.";
+    if (state == "no sound device yet") return "No sound device yet: its sound comes in once Hovercraft Audio plays.";
+    std::string s = state;
+    s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+    return s.back() == '.' ? s : s + ".";
+}
+
+// The one thing to know: the app still plays on its own Windows output, so it
+// is heard twice when that is Hovercraft Audio's output too. Muting it in
+// Windows silences the copy as well (measured 2026-12-12), so the way is
+// another output for it in Windows' Volume mixer.
+inline std::string SoundAlsoPlays(const std::string& display) { return display + " also still plays on Windows."; }
+
+inline std::string SoundOnlyHere(const std::string& display) {
+    return "To hear it only through Hovercraft Audio, give " + display + " another output in Windows' Volume mixer.";
+}
+
+inline std::string SoundHint(const std::string& display) { return SoundAlsoPlays(display) + " " + SoundOnlyHere(display); }
+
+// The command that brings an app's sound in, or takes it away. The router
+// takes the whole rest of the line as the program's name, spaces and all, and
+// refuses a '"': the name goes unquoted (1.0.0 bug round, 2026-12-13).
+inline std::string CaptureCommand(bool add, const std::string& program) {
+    return std::string(add ? "capture add " : "capture del ") + program;
+}
+
+// What "capture add <program>" and "capture del <program>" answered, said.
+inline std::string CaptureAddMessage(const std::string& reply, const std::string& program, const std::string& display) {
+    if (reply.empty()) return "Hovercraft Audio did not answer.";
+    if (reply.rfind("ok (it is there already)", 0) == 0) return "Sound: " + program + " is there already.";
+    if (reply.rfind("ok", 0) == 0)
+        return "Sound: " + program + " is added: cable it like any other box. " + SoundAlsoPlays(display) +
+               " (Press its box to see what to do.)";
+    return "App sound: " + Refusal(reply);
+}
+
+inline std::string CaptureDelMessage(const std::string& reply, const std::string& program) {
+    if (reply.empty()) return "Hovercraft Audio did not answer.";
+    if (reply.rfind("ok", 0) == 0)
+        return "Sound: " + program + " is taken out. Its cables stay in the routes: they come back if it is added again.";
+    return "App sound: " + Refusal(reply);
+}
+
+// ---------------------------------------------------------------------------
+// Presets: <state>\presets\<name>.txt, names in UTF-8 here and wide on disk.
+// stem().string() turned them into the ANSI code page: a Bengali name threw
+// (the window closed as the list opened), "Café" came back broken, so loading
+// read nothing and took out every cable, and delete said done and kept the
+// file (review, 2026-12-12).
+
+// The folder, also before the router has said where its state is (then the
+// one next to the window's program, as the Log tab does; it was "presets"
+// under whatever folder the window was started in: review, 2026-12-12).
+inline std::filesystem::path PresetDir(const std::string& stateDir, const std::wstring& fallbackStateDir) {
+    return std::filesystem::path(stateDir.empty() ? fallbackStateDir : Wide(stateDir)) / L"presets";
+}
+
+inline std::filesystem::path PresetFile(const std::filesystem::path& dir, const std::string& name) {
+    return dir / (Wide(name) + L".txt");
+}
+
+// Why a name cannot be a preset's file name, or empty when it can.
+inline std::string PresetNameProblem(const std::string& name) {
+    if (name.find_first_not_of(' ') == std::string::npos) return "Type a name for the preset first.";
+    for (unsigned char c : name)
+        if (c < 0x20 || std::string("\\/:*?\"<>|").find(static_cast<char>(c)) != std::string::npos)
+            return "A preset's name cannot hold \\ / : * ? \" < > |";
+    if (name.front() == '.' || name.front() == ' ' || name.back() == '.' || name.back() == ' ')
+        return "A preset's name cannot start or end with a dot or a space.";
+    // Names Windows keeps for devices, also with something after a dot ("nul.x").
+    std::string base = name.substr(0, name.find('.'));
+    while (!base.empty() && base.back() == ' ') base.pop_back();
+    for (char& c : base) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    static const char* kReserved[] = {"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+                                      "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+    for (const char* r : kReserved)
+        if (base == r) return "\"" + name + "\" is a name Windows keeps for itself: pick another.";
+    return {};
+}
+
+// The user's presets, by name, sorted.
+inline std::vector<std::string> ListPresets(const std::filesystem::path& dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fe;
+        if (!it->is_regular_file(fe)) continue;
+        const std::filesystem::path& p = it->path();
+        if (_wcsicmp(p.extension().c_str(), L".txt") == 0) names.push_back(Utf8(p.stem().wstring()));
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// False when the file cannot be read.
+inline bool ReadPreset(const std::filesystem::path& file, std::string& text) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    if (f.bad()) return false;
+    text = ss.str();
+    return true;
+}
+
+// A preset's routes, or why not. Never every cable taken out because a file
+// could not be read or holds a line the router would refuse.
+inline bool PresetRoutes(const std::string& text, std::vector<ar::Route>& routes, std::string& why) {
+    std::vector<std::string> errors;
+    routes = ar::ParseRoutes(text, errors);
+    if (!errors.empty()) {
+        why = errors.front();
+        return false;
+    }
+    return true;
+}
+
+// Writes next to it first and checks what was written, then puts it in
+// place: a failed save never leaves half a preset (or none) behind.
+inline bool WritePreset(const std::filesystem::path& file, const std::string& text, std::string& why) {
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::filesystem::path part = file;
+    part += L".new";
+    {
+        std::ofstream f(part, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            why = "cannot write in " + Utf8(file.parent_path().wstring());
+            return false;
+        }
+        f << text;
+        f.close();
+        if (f.fail()) {
+            why = "cannot write " + Utf8(part.filename().wstring());
+            return false;
+        }
+    }
+    std::string back;
+    if (!ReadPreset(part, back) || back != text) {
+        std::filesystem::remove(part, ec);
+        why = "what was written does not read back";
+        return false;
+    }
+    if (!MoveFileExW(part.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        // Read before the clean-up below, which sets its own (1.0.0 bug round, 2026-12-13).
+        const DWORD err = GetLastError();
+        std::filesystem::remove(part, ec);
+        why = "cannot replace " + Utf8(file.filename().wstring()) + " (error " + std::to_string(err) + ")";
+        return false;
+    }
+    return true;
+}
+
+// False, with why, when nothing was deleted.
+inline bool DeletePreset(const std::filesystem::path& file, std::string& why) {
+    std::error_code ec;
+    if (std::filesystem::remove(file, ec)) return true;
+    why = ec ? "Windows refused (error " + std::to_string(ec.value()) + ")" : std::string("it is not there any more");
+    return false;
+}
+
+// The version, small beside the name in the window, so a user can say which
+// one they have (owner, 2026-12-12). The window and the router come from one
+// setup; when the running router is another version (started before an update
+// and not since), both are named.
+inline std::string VersionLabel(const std::string& window, const std::string& router) {
+    if (router.empty() || router == window) return window;
+    return window + " (running " + router + ")";
+}
+
+inline std::string VersionTip(const std::string& window, const std::string& router) {
+    std::string t = "Hovercraft Audio " + window + ".";
+    if (!router.empty() && router != window)
+        t += " The Hovercraft Audio running now is " + router + ": it becomes " + window +
+             " when it is turned off and on again (the switch on the left).";
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// The Settings tab (owner, 2026-12-13): the sample rate, the buffer, the
+// microphone and Start with Windows, kept until changed there again.
+
+// What the router has: its status' "settings" line. 0: the device's own.
+struct ChosenSettings {
+    bool known = false;      // the router said (an older one has no such line)
+    int rate = 0, frames = 0;
+    bool capture = false;
+    std::vector<int> rates;  // the rates it may offer for this device
+    std::string note;        // why the chosen rate is not the one playing
+};
+
+inline bool SettingsLine(const std::string& line, ChosenSettings& c) {
+    if (line.rfind("settings ", 0) != 0) return false;
+    c = ChosenSettings();
+    c.known = true;
+    c.rate = std::atoi(Field(line, "rate").c_str());
+    c.frames = std::atoi(Field(line, "frames").c_str());
+    c.capture = Field(line, "capture") == "1";
+    std::string list = Field(line, "rates");
+    size_t at = 0;
+    while (at < list.size()) {
+        size_t comma = list.find(',', at);
+        if (comma == std::string::npos) comma = list.size();
+        const int r = std::atoi(list.substr(at, comma - at).c_str());
+        if (r > 0) c.rates.push_back(r);
+        at = comma + 1;
+    }
+    c.note = Field(line, "note");
+    return true;
+}
+
+// The one "config" command Save sends: only what changed ("" when nothing
+// did). The microphone is Windows sound's only (an interface's inputs are
+// always there).
+inline std::string SettingsCommand(const ChosenSettings& now, int rate, int frames, bool capture, bool windowsSound) {
+    std::string c;
+    if (rate != now.rate) c += " rate=" + std::to_string(rate);
+    if (frames != now.frames) c += " frames=" + std::to_string(frames);
+    if (windowsSound && capture != now.capture) c += std::string(" capture=") + (capture ? "1" : "0");
+    return c.empty() ? c : "config" + c;
+}
+
+// "480 frames (10.0 ms)" at that rate.
+inline std::string FramesText(int frames, int rate) {
+    char t[64];
+    if (rate > 0) std::snprintf(t, sizeof t, "%d frames (%.1f ms)", frames, 1000.0 * frames / rate);
+    else std::snprintf(t, sizeof t, "%d frames", frames);
+    return t;
+}
+
+}  // namespace ar::gui

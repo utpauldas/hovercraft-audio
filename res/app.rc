@@ -1,0 +1,41 @@
+// Hovercraft Audio - the icon and version for the programs (router, window, setup,
+// driver, command line). AR_FILE_DESC and AR_FILE_NAME come from each program's .rc;
+// the driver also sets AR_FILE_TYPE (VFT_DLL) and AR_NO_ICON.
+#include <winver.h>
+#include "version.h"
+
+#ifndef AR_FILE_TYPE
+#define AR_FILE_TYPE VFT_APP
+#endif
+
+#ifndef AR_NO_ICON
+1 ICON "hovercraft_audio.ico"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION AR_VERSION_RC
+PRODUCTVERSION AR_VERSION_RC
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE AR_FILE_TYPE
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Samz Paul"
+            VALUE "FileDescription", AR_FILE_DESC
+            VALUE "FileVersion", AR_VERSION_TEXT
+            VALUE "LegalCopyright", "Copyright (C) 2026 Samz Paul. GNU GPL version 3."
+            VALUE "OriginalFilename", AR_FILE_NAME
+            VALUE "ProductName", "Hovercraft Audio"
+            VALUE "ProductVersion", AR_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
