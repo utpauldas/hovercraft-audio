@@ -6,7 +6,7 @@ music apps (Ableton Live, VirtualDJ, FL Studio, REAPER, any ASIO app) can use
 the same sound device at the same time, and cables in its window send any
 channel of any app anywhere: to the speakers, or into another app.
 
-You need: Windows 10 or 11, 64-bit. Apps must be 64-bit (the driver is
+You need: Windows 10 (version 1803 or later) or 11, 64-bit. Apps must be 64-bit (the driver is
 64-bit only). Bringing in an app's own Windows sound (see below) needs
 Windows 10 version 2004 or later.
 
@@ -15,8 +15,9 @@ Windows 10 version 2004 or later.
 -------------
 
 1. Run HovercraftAudio-Setup-<version>.exe.
-2. Windows may warn "Windows protected your PC": the setup is not signed with
-   a paid certificate. Click "More info", then "Run anyway".
+2. Windows may warn first, because the setup is not signed with a paid
+   certificate. "Windows protected your PC": click "More info", then "Run
+   anyway". "Open File - Security Warning": click "Run".
 3. Choose what Hovercraft Audio plays through:
    - "Windows sound": the computer's own speakers and microphone (or whatever
      is chosen in Windows). Other programs keep playing as usual.
@@ -101,7 +102,8 @@ call) do not use ASIO. Their sound can still come in as a box:
 1. Start the app and let it play something.
 2. In the window press "App sound..." and pick the app.
 3. A box "Sound: <app>" appears with two outputs (left, right). Cable it like
-   any other: into Live's inputs, into OBS, to the speakers.
+   any other: into Live's inputs, to the speakers (or into OBS, with an ASIO
+   input plugin for OBS).
 
 Up to 8 such boxes. They are remembered and come back when the app runs again.
 
@@ -118,7 +120,6 @@ The window's "Settings" tab holds the sample rate, the buffer, the microphone
 and Start with Windows. Change them, then press "Save": they are kept until you
 change them there again. A new rate or buffer restarts the sound for a moment
 (apps on Hovercraft Audio restart their audio by themselves).
-
 
 - Device: at the top of the window. "Windows sound" or any ASIO driver on the
   PC. If an interface is unplugged, Hovercraft Audio plays on Windows sound
@@ -161,7 +162,7 @@ Which version you have: beside the name at the top of the window.
 - An app does not list "Hovercraft": it is a 32-bit app, or it was open during
   the install (start it again).
 - An app says the sample rate cannot be set: set the app to the rate the
-  rate in the Settings tab (or choose the app's rate there).
+  Settings tab shows, or choose the app's rate there.
 - No microphone in the apps: turn the Microphone on in the Settings tab,
   and allow desktop apps to use the microphone in Windows' Privacy settings.
 - A program is missing or the setup says it could not write a file: an

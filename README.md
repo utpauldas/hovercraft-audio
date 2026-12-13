@@ -21,8 +21,8 @@ Windows 10 (version 1803 or later) or Windows 11, 64-bit; the driver is for
 **Download:** the setup is on Hovercraft Audio's Gumroad page (free):
 https://djsamzpaulz.gumroad.com/l/hovercraft-audio. It is
 not signed with a paid certificate: the browser may ask to keep the file, and
-Windows may say "Windows protected your PC" (click "More info", then "Run
-anyway").
+Windows may warn before it runs ("Windows protected your PC": click "More
+info", then "Run anyway"; "Open File - Security Warning": click "Run").
 
 The ASIO driver it puts on the PC is called **Hovercraft**. How to use it:
 [GUIDE.md](GUIDE.md) (it also comes with the program, as Guide.txt). What is
@@ -103,7 +103,7 @@ the routes and presets). What was done goes to `%TEMP%\HovercraftAudioSetup.log`
 Which version is here: it is shown small beside the name at the top of the
 window, on the first line of the tip of the icon by the clock, and in every
 program's Properties (the driver's too). Apps on the driver are given it as a
-number (0.3.8 is 308).
+number (1.0.0 is 10000).
 
 The window's **Update** button (and the icon by the clock) keeps Hovercraft Audio
 up to date. Once a week, and at once after it was updated, the router asks the
