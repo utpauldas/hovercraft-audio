@@ -1,0 +1,57 @@
+# Builds, tests and packages Hovercraft Audio on GitHub's own computers, from
+# nothing but this repository's source. The setup it makes is kept with the run
+# (Actions > the run > Artifacts). Nothing is published from here.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  test:
+    name: Tests
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the compiler, the SDK and Dear ImGui (fingerprints checked)
+        run: .\dev\fetch.ps1
+      - name: Build
+        run: .\dev\build.ps1
+      - name: Unit tests
+        run: .\build\bin\ar_unit_tests.exe
+      - name: Driver and router tests (silent test clock)
+        run: .\tests\run-tests.ps1
+
+  setup:
+    name: Setup
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the compiler, the SDK and Dear ImGui (fingerprints checked)
+        run: .\dev\fetch.ps1
+      - name: Build the release and its setup
+        run: .\dev\package.ps1
+      - name: Fingerprint
+        run: Get-ChildItem dist\*.exe | Get-FileHash -Algorithm SHA256 | Format-List Path, Hash
+      - name: Keep the setup with this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: HovercraftAudio-Setup
+          path: dist/*.exe
+          if-no-files-found: error
