@@ -6,6 +6,8 @@ music apps (Ableton Live, VirtualDJ, FL Studio, REAPER, any ASIO app) can use
 the same sound device at the same time, and cables in its window send any
 channel of any app anywhere: to the speakers, or into another app.
 
+Website: https://hovercraftaudio.com
+
 You need: Windows 10 (version 1803 or later) or 11, 64-bit. Apps must be 64-bit (the driver is
 64-bit only). Bringing in an app's own Windows sound (see below) needs
 Windows 10 version 2004 or later.

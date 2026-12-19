@@ -18,6 +18,8 @@ itself as soon as it can start.
 Windows 10 (version 1803 or later) or Windows 11, 64-bit; the driver is for
 64-bit apps.
 
+**Website:** https://hovercraftaudio.com
+
 **Download:** the setup is on Hovercraft Audio's Gumroad page (free):
 https://djsamzpaulz.gumroad.com/l/hovercraft-audio. It is
 not signed with a paid certificate: the browser may ask to keep the file, and
