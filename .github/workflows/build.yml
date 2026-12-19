@@ -1,6 +1,7 @@
 # Builds, tests and packages Hovercraft Audio on GitHub's own computers, from
-# nothing but this repository's source. The setup it makes is kept with the run
-# (Actions > the run > Artifacts). Nothing is published from here.
+# nothing but this repository's source. The setup it makes is checked and its
+# fingerprint written in the log; nothing is kept or published from here
+# (downloads: https://hovercraftaudio.com).
 name: Build
 
 on:
@@ -49,9 +50,3 @@ jobs:
         run: .\dev\package.ps1
       - name: Fingerprint
         run: Get-ChildItem dist\*.exe | Get-FileHash -Algorithm SHA256 | Format-List Path, Hash
-      - name: Keep the setup with this run
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: HovercraftAudio-Setup
-          path: dist/*.exe
-          if-no-files-found: error
