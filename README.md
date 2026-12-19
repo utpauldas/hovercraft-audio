@@ -181,21 +181,10 @@ Everything the dev build puts on a PC goes on and off with one script:
 
 See the script's header for exactly what it touches.
 
-## Code signing policy
+## Privacy
 
-Hovercraft Audio is applying to SignPath Foundation; the setups out now (1.0.0)
-are not signed yet. Once accepted: free code signing provided by
-[SignPath.io](https://signpath.io), certificate by
-[SignPath Foundation](https://signpath.org).
-
-- **Signed:** only Hovercraft Audio's own programs and setup, built by GitHub
-  Actions from this repository (`.github/workflows/build.yml`).
-- **Author and reviewer, and approver of every release:**
-  [Samz Paul](https://github.com/utpauldas).
-- **Privacy policy:** https://hovercraftaudio.com/privacy/ (the program sends
-  only its update check, which can be turned off; see Updates).
-
-The whole policy: https://hovercraftaudio.com/code-signing-policy/
+The program sends only its update check, which can be turned off (see Updates).
+Privacy policy: https://hovercraftaudio.com/privacy/
 
 ## Licence
 
