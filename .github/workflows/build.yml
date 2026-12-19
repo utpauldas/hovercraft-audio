@@ -32,8 +32,8 @@ jobs:
         run: .\dev\build.ps1
       - name: Unit tests
         run: .\build\bin\ar_unit_tests.exe
-      - name: Driver and router tests (silent test clock)
-        run: .\tests\run-tests.ps1
+      - name: Driver and router tests (silent test clock, as an ordinary user)
+        run: .\dev\ci-tests.ps1
 
   setup:
     name: Setup

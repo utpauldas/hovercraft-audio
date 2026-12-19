@@ -128,6 +128,9 @@ function Invoke-Switch([string]$what) {
 
 try {
     "Hovercraft Audio tests"
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        '  note: run as administrator. Part 12 (Update) needs an ordinary user: an elevated router refuses to update from this folder.'
+    }
     Set-DeviceFile
     Start-Router @()
 
@@ -413,6 +416,8 @@ try {
         Check 'skipped: the driver is switched on (needs admin to test)' $true
     } else {
         Stop-Router
+        # A freshly made Windows (or a new user) has no Run key yet (GitHub's computers, 2026-12-19).
+        if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
         Set-ItemProperty -LiteralPath $runKey -Name 'AudioRouterDev' -Value 'test'
         $sw = Invoke-Switch 'off'
         Check 'off reports OFF' ($sw.Out -match 'OFF \(normal sound\)') $sw.Out
