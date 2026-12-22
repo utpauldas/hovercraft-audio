@@ -36,6 +36,7 @@
 #include <string>
 #include <vector>
 
+#include "../common/full_speed.h"
 #include "asiosys.h"
 #include "asio.h"
 #include "iasiodrv.h"
@@ -454,6 +455,7 @@ private:
             boosted = true;
             DWORD task = 0;
             if (HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task)) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
+            ar::FullSpeedThread();  // (laptop test of 1.2.0, 2026-12-22)
         }
         LARGE_INTEGER t0, t1;
         QueryPerformanceCounter(&t0);

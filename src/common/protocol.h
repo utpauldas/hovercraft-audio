@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -71,9 +72,16 @@ struct alignas(64) ClientSlot {
     std::atomic<uint64_t> cyclesDone;
     float peakIn[kClientChannels];      // meters for the GUI (written by the router)
     float peakOut[kClientChannels];
+    // A sample rate the app asked for and did not get (0: none), for the window
+    // to say so (owner, 2026-12-20: FL Studio asked 44100 on a 48000 device).
+    // It sits in what was padding before "in": the layout is the same as 1.0.0's,
+    // so drivers and routers of both versions still work together (asserts below).
+    std::atomic<uint32_t> askedRate;
     alignas(64) float in[2][kClientChannels][kMaxFrames];   // router -> app
     alignas(64) float out[2][kClientChannels][kMaxFrames];  // app -> router
 };
+static_assert(offsetof(ClientSlot, peakOut) == 304 && offsetof(ClientSlot, askedRate) == 432 && offsetof(ClientSlot, in) == 448,
+              "ClientSlot's layout is shared with the drivers of older versions: it may not move");
 
 // ---------------------------------------------------------------------------
 // "Straight to the device" (pass-through). While no router runs, every app on

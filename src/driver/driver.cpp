@@ -53,7 +53,10 @@
 #include "asio.h"
 #include "iasiodrv.h"
 
+#include "../common/full_speed.h"
 #include "../common/protocol.h"
+#include "../common/rates.h"
+#include "../common/sample_format.h"
 #include "../common/state.h"
 #include "device.h"
 #include "driver_logic.h"
@@ -577,6 +580,7 @@ private:
             DWORD task = 0;
             HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
             if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
+            ar::FullSpeedThread();
             bool lost = false;      // Windows sound went, and none at the app's format came back yet
             ULONGLONG retryAt = 0;  // ...looked for again from then
             while (l.order.load() == kStart) {
@@ -699,6 +703,10 @@ public:
     Driver() { ++g_objects; }
     ~Driver() {
         if (buffersReady_) disposeBuffers();
+        // Asked about one rate, told no, and closed without playing (FL Studio):
+        // the router says it in the window (rates.h RateToTell).
+        if (mode_ == Mode::Routed)
+            if (const uint32_t r = ar::RateToTell(madeBuffers_, saidYes_, refused_)) TellRouterAsked(r);
         // The way it plays first, then the router's memory (see EnsureMode).
         const bool opened = mode_ != Mode::None;
         mode_ = Mode::None;
@@ -734,6 +742,9 @@ public:
     ASIOBool init(void* sysHandle) override {
         hwnd_ = static_cast<HWND>(sysHandle);
         if (mode_ != Mode::None) return ASIOTrue;  // asked twice
+        // An app that takes whole-number samples only gets those (sample_format.h).
+        int32_ = ar::WantsIntegerSamples(Utf8(AppName()));
+        if (int32_) DLog("takes whole-number samples only: given 32-bit integer");
         if (!MapTable()) DLog("no direct table (%lu): playing without telling the router", GetLastError());
         return EnsureMode() ? ASIOTrue : ASIOFalse;
     }
@@ -772,6 +783,10 @@ public:
         const auto lock = AppLock();
         if (!buffersReady_) return ASE_NotPresent;
         if (running_.load()) return ASE_OK;
+        // It plays at Hovercraft Audio's rate after all (Live and VirtualDJ ask for
+        // their last rate, are told no and play on): nothing for the window to say
+        // (laptop test of 1.1.0, 2026-12-22). One that gives up says it (RateToTell).
+        if (askedRate_) TellAskedRate(0);
         if (mode_ == Mode::Routed) {
             for (int ch = 0; ch < kClientChannels; ++ch) {
                 if (slot_->activeOut.load() & (1u << ch)) {
@@ -845,8 +860,8 @@ public:
 
     ASIOError getChannels(long* numInputChannels, long* numOutputChannels) override {
         if (mode_ == Mode::None) return ASE_NotPresent;
-        *numInputChannels = kClientChannels;
-        *numOutputChannels = kClientChannels;
+        *numInputChannels = ChannelCount();
+        *numOutputChannels = ChannelCount();
         return ASE_OK;
     }
 
@@ -881,8 +896,15 @@ public:
     ASIOError canSampleRate(ASIOSampleRate sampleRate) override {
         const auto lock = AppLock();
         if (mode_ == Mode::None) return ASE_NotPresent;
-        if (static_cast<uint32_t>(sampleRate + 0.5) != CurrentRate()) return ASE_NoClock;
+        if (static_cast<uint32_t>(sampleRate + 0.5) != CurrentRate()) {
+            if (refused_.size() < 32) {
+                refused_.push_back(static_cast<uint32_t>(sampleRate + 0.5));
+                DLog("asked whether %.0f Hz would do: no (it plays at %u Hz)", sampleRate, CurrentRate());
+            }
+            return ASE_NoClock;
+        }
         toldRate_ = CurrentRate();
+        saidYes_ = true;
         return ASE_OK;
     }
 
@@ -900,10 +922,14 @@ public:
         const uint32_t want = static_cast<uint32_t>(sampleRate + 0.5);
         if (want == 0 || want == CurrentRate()) {
             toldRate_ = CurrentRate();
+            if (want) TellAskedRate(0);
             return ASE_OK;
         }
         // Windows sound has no settings window of its own to name (1.0.0 bug round, 2026-12-13).
         SetError(RateRefusalText(PlaysOnInterface()));
+        TellAskedRate(want);
+        if (refused_.size() < 32) refused_.push_back(want);
+        DLog("asked for %u Hz: refused (it plays at %u Hz)", want, CurrentRate());
         return ASE_NoClock;
     }
 
@@ -933,14 +959,15 @@ public:
     ASIOError getChannelInfo(ASIOChannelInfo* info) override {
         const auto lock = AppLock();
         if (mode_ == Mode::None) return ASE_NotPresent;
-        if (info->channel < 0 || info->channel >= kClientChannels) return ASE_InvalidParameter;
+        if (info->channel < 0 || info->channel >= ChannelCount()) return ASE_InvalidParameter;
         uint32_t mask = 0;
         if (mode_ == Mode::Routed) mask = info->isInput ? slot_->activeIn.load() : slot_->activeOut.load();
         else mask = info->isInput ? inMask_ : outMask_;
         info->isActive = (mask & (1u << info->channel)) ? ASIOTrue : ASIOFalse;
         info->channelGroup = 0;
-        info->type = ASIOSTFloat32LSB;
-        std::snprintf(info->name, sizeof info->name, "%s %ld", info->isInput ? "In" : "Out", info->channel + 1);
+        info->type = int32_ ? ASIOSTInt32LSB : ASIOSTFloat32LSB;
+        std::snprintf(info->name, sizeof info->name, "%s",
+                      ar::ChannelName(info->isInput == ASIOTrue, info->channel, int32_).c_str());
         return ASE_OK;
     }
 
@@ -980,7 +1007,7 @@ public:
         }
         for (long i = 0; i < numChannels; ++i) {
             const ASIOBufferInfo& bi = bufferInfos[i];
-            if (bi.channelNum < 0 || bi.channelNum >= kClientChannels) return ASE_InvalidParameter;
+            if (bi.channelNum < 0 || bi.channelNum >= ChannelCount()) return ASE_InvalidParameter;
         }
         callbacks_ = callbacks;
         useTimeInfo_ = callbacks->asioMessage &&
@@ -989,8 +1016,36 @@ public:
         const bool resetSupported =
             callbacks->asioMessage && callbacks->asioMessage(kAsioSelectorSupported, kAsioResetRequest, nullptr, nullptr) == 1;
         asked_.store(0);
-        if (mode_ == Mode::Routed) return CreateRouted(bufferInfos, numChannels, bufferSize, resetSupported, gen, rate);
-        return CreateDirect(bufferInfos, numChannels, bufferSize, resetSupported);
+        shadows_.clear();
+        const ASIOError made = mode_ == Mode::Routed
+                                   ? CreateRouted(bufferInfos, numChannels, bufferSize, resetSupported, gen, rate)
+                                   : CreateDirect(bufferInfos, numChannels, bufferSize, resetSupported);
+        if (made == ASE_OK && int32_) GiveIntegerBuffers(bufferInfos, numChannels, bufferSize);
+        return made;
+    }
+
+    // An app that takes whole numbers (int32_) gets buffers of its own; the ones
+    // made for it above (float, the router's or the device's) stay as they are,
+    // and CallApp turns one into the other around each of its calls. So every
+    // way of playing, and every move between them, works as for any other app.
+    // The channels an app sees: fewer for an app that takes whole numbers
+    // (sample_format.h kIntegerAppChannels).
+    long ChannelCount() const { return int32_ ? ar::kIntegerAppChannels : kClientChannels; }
+
+    void GiveIntegerBuffers(ASIOBufferInfo* bufferInfos, long numChannels, long bufferSize) {
+        const size_t frames = static_cast<size_t>(bufferSize);
+        intMem_.assign(2 * static_cast<size_t>(numChannels) * frames, 0);
+        intFrames_ = static_cast<uint32_t>(bufferSize);
+        std::vector<Shadow> s;
+        for (long i = 0; i < numChannels; ++i) {
+            ASIOBufferInfo& bi = bufferInfos[i];
+            for (long h = 0; h < 2; ++h) {
+                int32_t* own = intMem_.data() + (static_cast<size_t>(i) * 2 + h) * frames;
+                s.push_back({h, bi.isInput == ASIOTrue, static_cast<float*>(bi.buffers[h]), own});
+                bi.buffers[h] = own;
+            }
+        }
+        shadows_ = std::move(s);
     }
 
     ASIOError disposeBuffers() override {
@@ -1003,6 +1058,7 @@ public:
             engineDeferred_ = true;
             return ASE_OK;
         }
+        shadows_.clear();  // (kept above: those buffers stay until the app's next call)
         if (mode_ == Mode::Routed) {
             StopWorker();
             if (slot_) {
@@ -1076,6 +1132,26 @@ private:
     enum class Mode { None, Routed, Direct };
 
     void SetError(const std::string& text) { std::snprintf(error_, sizeof error_, "%s", text.c_str()); }
+
+    // "asked <rate> <app>" to the router, at most 300 ms (the app is closing the driver).
+    void TellRouterAsked(uint32_t rate) {
+        const std::string req = "asked " + std::to_string(rate) + " " + Utf8(AppName());
+        char reply[64];
+        DWORD got = 0;
+        const std::wstring pipe = ar::PipeName();
+        if (!CallNamedPipeW(pipe.c_str(), const_cast<char*>(req.data()), static_cast<DWORD>(req.size()), reply, sizeof reply,
+                            &got, 300))
+            DLog("could not tell Hovercraft Audio that the app asked for %u Hz (%lu)", rate, GetLastError());
+        else
+            DLog("asked for %u Hz and closed: told Hovercraft Audio", rate);
+    }
+
+    // The rate the app asked for and did not get, for the window to say (protocol.h
+    // askedRate): kept, and put in each slot the app takes.
+    void TellAskedRate(uint32_t rate) {
+        askedRate_ = rate;
+        if (slot_) slot_->askedRate.store(rate);
+    }
 
     // A createBuffers that refuses asks the app to restart, once for each format
     // it should come back with (driver_logic.h RestartAsk; 1.0.0 bug round,
@@ -1552,6 +1628,7 @@ private:
                 sl.activeOut.store(0);
                 sl.lateCount.store(0);
                 sl.cyclesDone.store(0);
+                sl.askedRate.store(askedRate_);
                 sl.pid.store(pid);
                 slot_ = &sl;
                 slotIndex_ = s;
@@ -1606,6 +1683,7 @@ private:
         if (!slot_) return;
         slot_->activeIn.store(0);
         slot_->activeOut.store(0);
+        slot_->askedRate.store(0);
         ClearAppStamp(slot_->app);  // before the pid (as ReleaseHolder; 1.0.0 bug round, 2026-12-13)
         slot_->pid.store(0);
         slot_->state.store(kSlotFree, std::memory_order_release);
@@ -1636,6 +1714,7 @@ private:
         buffersFrames_ = static_cast<uint32_t>(bufferSize);
         buffersRate_ = rate;
         buffersReady_ = true;
+        madeBuffers_ = true;
         restartAsk_.Clear();
         DLog("routed buffers: %ld frames, %u in, %u out channels; restart on request %s", bufferSize,
              static_cast<unsigned>(__builtin_popcount(inMask)), static_cast<unsigned>(__builtin_popcount(outMask)),
@@ -1719,6 +1798,7 @@ private:
         HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
         if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
         else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        ar::FullSpeedThread();  // (laptop test of 1.2.0, 2026-12-22)
         LARGE_INTEGER qf;
         QueryPerformanceFrequency(&qf);
         PidWatch router;
@@ -1864,6 +1944,16 @@ private:
     }
 
     void CallApp(long index, uint64_t pos, uint64_t ns, uint32_t rate) {
+        // Whole numbers in for an app that takes them (see GiveIntegerBuffers).
+        for (const Shadow& s : shadows_)
+            if (s.input && s.half == index) ar::FloatsToInt32(s.f, s.i, intFrames_);
+        CallAppNow(index, pos, ns, rate);
+        // ...and out. Not if the app let go of its buffers inside its call.
+        for (const Shadow& s : shadows_)
+            if (!s.input && s.half == index) ar::Int32ToFloats(s.i, s.f, intFrames_);
+    }
+
+    void CallAppNow(long index, uint64_t pos, uint64_t ns, uint32_t rate) {
         if (useTimeInfo_) {
             ASIOTime t;
             std::memset(&t, 0, sizeof t);
@@ -1977,6 +2067,7 @@ private:
         buffersFrames_ = static_cast<uint32_t>(bufferSize);
         buffersRate_ = rate_;
         buffersReady_ = true;
+        madeBuffers_ = true;
         restartAsk_.Clear();
         DLog("direct buffers on '%s': %ld frames, %u in, %u out channels (device %u in, %u out); restart on request %s",
              Utf8(dName_).c_str(), bufferSize, static_cast<unsigned>(__builtin_popcount(inMask)),
@@ -2442,6 +2533,7 @@ private:
         if (parkedSlot_) {
             parkedSlot_->activeIn.store(0);
             parkedSlot_->activeOut.store(0);
+            parkedSlot_->askedRate.store(0);
             ClearAppStamp(parkedSlot_->app);  // before the pid (as ReleaseHolder; 1.0.0 bug round, 2026-12-13)
             parkedSlot_->pid.store(0);
             parkedSlot_->state.store(kSlotFree, std::memory_order_release);
@@ -2510,9 +2602,24 @@ private:
     std::vector<float> dMem_;
     float* dIn_[2][kClientChannels] = {};
     float* dOut_[2][kClientChannels] = {};
+    // Whole-number samples (an app that takes no others: see init).
+    struct Shadow {
+        long half;
+        bool input;
+        float* f;    // the buffer made for it, as for any app
+        int32_t* i;  // the one it was given
+    };
+    bool int32_ = false;
+    std::vector<Shadow> shadows_;
+    std::vector<int32_t> intMem_;
+    uint32_t intFrames_ = 0;
     uint32_t inMask_ = 0, outMask_ = 0;
     uint32_t devInCh_ = 0, devOutCh_ = 0;  // the device's channels (DirectCycle)
     uint32_t toldRate_ = 0;                 // the rate the app was told (0: not yet)
+    uint32_t askedRate_ = 0;                // a rate it asked for and did not get (TellAskedRate)
+    std::vector<uint32_t> refused_;         // the rates it asked about and was told no (RateToTell)
+    bool madeBuffers_ = false;              // it made its buffers once (it plays)
+    bool saidYes_ = false;                  // a rate it asked about would do
     RestartAsk restartAsk_;                 // the format a refusing createBuffers last asked a restart for
     std::atomic<ULONGLONG> roomLookAt_{0};
     std::atomic<bool> roomSeen_{false};

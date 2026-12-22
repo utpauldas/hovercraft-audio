@@ -154,4 +154,39 @@
         CHECK(dev.get() != first && dev->OutChannels() == 6);
         CHECK(static_cast<drvfix::FakeDevice*>(dev.get())->started);
     }
+    // SynthMaster (GitHub issue #1, 2026-12-22): "Unsupported ASIO channel type!"
+    // with 32-bit float. Apps that take whole numbers only get those; every other
+    // app floats as before.
+    {
+        CHECK(ar::WantsIntegerSamples("SynthMaster3"));
+        CHECK(ar::WantsIntegerSamples("synthmaster3free"));
+        CHECK(ar::WantsIntegerSamples("SynthMasterOne"));
+        CHECK(!ar::WantsIntegerSamples("Ableton Live 12 Suite"));
+        CHECK(!ar::WantsIntegerSamples("FL64"));
+        CHECK(!ar::WantsIntegerSamples("ar_test_host"));
+        CHECK(!ar::WantsIntegerSamples("MySynthMaster"));  // the start of the name only
+        // Full scale, the ends, silence, and not a number.
+        CHECK(ar::ToInt32(0.0f) == 0);
+        CHECK(ar::ToInt32(0.5f) == (1 << 30));
+        CHECK(ar::ToInt32(-1.0f) == INT32_MIN);
+        CHECK(ar::ToInt32(1.0f) == INT32_MAX);
+        CHECK(ar::ToInt32(3.0f) == INT32_MAX && ar::ToInt32(-3.0f) == INT32_MIN);
+        CHECK(ar::ToInt32(std::numeric_limits<float>::quiet_NaN()) == 0);
+        CHECK(ar::FromInt32(INT32_MIN) == -1.0f && ar::FromInt32(1 << 30) == 0.5f && ar::FromInt32(0) == 0.0f);
+        // There and back: a float's own precision kept (the counting signal of the
+        // tests too: steps of 1/65536).
+        float f[6] = {0.0f, 1.0f / 65536.0f, 0.25f, -0.7f, 0.999f, 12345.0f / 65536.0f};
+        int32_t i[6];
+        float back[6];
+        ar::FloatsToInt32(f, i, 6);
+        ar::Int32ToFloats(i, back, 6);
+        for (int k = 0; k < 6; ++k) CHECK(back[k] == f[k]);
+        // SynthMaster's I/O Setup sorts the names and keeps the choice by place:
+        // its channels' names sort in their own order; everyone else's as before.
+        CHECK(ar::ChannelName(false, 0, true) == "Out 01" && ar::ChannelName(true, 15, true) == "In 16");
+        CHECK(ar::ChannelName(false, 0, false) == "Out 1" && ar::ChannelName(false, 31, false) == "Out 32");
+        std::vector<std::string> names;
+        for (long c = 0; c < ar::kIntegerAppChannels; ++c) names.push_back(ar::ChannelName(false, c, true));
+        CHECK(std::is_sorted(names.begin(), names.end()));
+    }
 }

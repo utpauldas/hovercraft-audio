@@ -36,8 +36,9 @@ struct SoundApp {
 std::vector<SoundApp> AppsWithSound();
 
 // The top process of a running app by its exe name (0: not running). With
-// several, the oldest.
-uint32_t TopProcessOf(const std::string& exe);
+// several, the one playing in Windows now (keep: the one listened to already,
+// kept while it is as good as any), else the oldest.
+uint32_t TopProcessOf(const std::string& exe, uint32_t keep = 0);
 
 // "Chrome.EXE " -> "chrome"; empty if it is no usable name (a path, a
 // pattern, anything a route line or the window cannot take).

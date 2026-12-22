@@ -239,11 +239,68 @@ int Capture(DWORD pid, double seconds, bool mute) {
 
 }  // namespace
 
+// Holds the default microphone in exclusive mode for a while, as another
+// program may (the router's look-again of a missing microphone is tried with it).
+int HoldMic(double seconds) {
+    IMMDeviceEnumerator* en = nullptr;
+    IMMDevice* dev = nullptr;
+    IAudioClient* client = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                reinterpret_cast<void**>(&en))) ||
+        FAILED(en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev)) ||
+        FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client)))) {
+        std::puts("held=0 error=no microphone");
+        return 1;
+    }
+    const int rates[] = {48000, 44100};
+    const int bits[] = {16, 24, 32};
+    HRESULT hr = E_FAIL;
+    for (int r : rates)
+        for (int b : bits)
+            for (int ch = 2; ch >= 1 && FAILED(hr); --ch) {
+                WAVEFORMATEX f{};
+                f.wFormatTag = WAVE_FORMAT_PCM;
+                f.nChannels = static_cast<WORD>(ch);
+                f.nSamplesPerSec = static_cast<DWORD>(r);
+                f.wBitsPerSample = static_cast<WORD>(b);
+                f.nBlockAlign = static_cast<WORD>(ch * b / 8);
+                f.nAvgBytesPerSec = f.nSamplesPerSec * f.nBlockAlign;
+                REFERENCE_TIME per = 0;
+                client->GetDevicePeriod(nullptr, &per);
+                hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, per ? per * 4 : 200000, per ? per * 4 : 200000, &f, nullptr);
+                if (FAILED(hr)) {
+                    client->Release();
+                    client = nullptr;
+                    dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                }
+            }
+    if (FAILED(hr)) {
+        std::printf("held=0 error=exclusive refused (0x%08lx)\n", static_cast<unsigned long>(hr));
+        return 1;
+    }
+    client->Start();
+    std::printf("held=1\n");
+    std::fflush(stdout);
+    Sleep(static_cast<DWORD>(seconds * 1000));
+    client->Stop();
+    client->Release();
+    dev->Release();
+    en->Release();
+    std::puts("released=1");
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (argc >= 4 && std::wstring(argv[1]) == L"tone") return Tone(_wtof(argv[2]), _wtof(argv[3]));
+    if (argc >= 3 && std::wstring(argv[1]) == L"hold-mic") return HoldMic(_wtof(argv[2]));
+    // A copy that only runs, with no sound (tests: two copies of one program, 2026-12-22).
+    if (argc >= 3 && std::wstring(argv[1]) == L"wait") {
+        Sleep(static_cast<DWORD>(_wtof(argv[2]) * 1000.0));
+        return 0;
+    }
     if (argc >= 4 && std::wstring(argv[1]) == L"capture")
         return Capture(static_cast<DWORD>(_wtoi(argv[2])), _wtof(argv[3]), argc >= 5 && std::wstring(argv[4]) == L"mute");
-    std::puts("loopback_probe tone <seconds> <amplitude> | capture <pid> <seconds> [mute]");
+    std::puts("loopback_probe tone <seconds> <amplitude> | capture <pid> <seconds> [mute] | hold-mic <seconds> | wait <seconds>");
     return 64;
 }

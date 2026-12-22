@@ -154,14 +154,13 @@ std::string Description(uint32_t pid) {
     return Narrow(text);
 }
 
-}  // namespace
-
-std::vector<SoundApp> AppsWithSound() {
-    std::vector<SoundApp> found;
+// The processes with a sound session on an output now, and whether it plays
+// (active) at the moment.
+std::map<uint32_t, bool> SoundSessions() {
+    std::map<uint32_t, bool> found;
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     IMMDeviceEnumerator* en = nullptr;
     IMMDeviceCollection* devices = nullptr;
-    std::set<uint32_t> pids;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
                                    reinterpret_cast<void**>(&en))) &&
         SUCCEEDED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) {
@@ -182,8 +181,12 @@ std::vector<SoundApp> AppsWithSound() {
                     if (SUCCEEDED(list->GetSession(i, &c)) &&
                         SUCCEEDED(c->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(&c2)))) {
                         DWORD pid = 0;
+                        AudioSessionState st = AudioSessionStateInactive;
                         // (0 and the system's sounds are no app.)
-                        if (SUCCEEDED(c2->GetProcessId(&pid)) && pid && c2->IsSystemSoundsSession() != S_OK) pids.insert(pid);
+                        if (SUCCEEDED(c2->GetProcessId(&pid)) && pid && c2->IsSystemSoundsSession() != S_OK) {
+                            c2->GetState(&st);
+                            found[pid] = found[pid] || st == AudioSessionStateActive;
+                        }
                     }
                     Drop(c2);
                     Drop(c);
@@ -197,7 +200,15 @@ std::vector<SoundApp> AppsWithSound() {
     Drop(devices);
     Drop(en);
     if (com) CoUninitialize();
+    return found;
+}
 
+}  // namespace
+
+std::vector<SoundApp> AppsWithSound() {
+    std::vector<SoundApp> found;
+    std::set<uint32_t> pids;
+    for (const auto& [pid, active] : SoundSessions()) pids.insert(pid);
     const auto all = Processes();
     std::set<std::string> seen;
     for (uint32_t pid : pids) {
@@ -217,23 +228,37 @@ std::vector<SoundApp> AppsWithSound() {
     return found;
 }
 
-uint32_t TopProcessOf(const std::string& exe) {
+uint32_t TopProcessOf(const std::string& exe, uint32_t keep) {
     const std::string want = SoundAppName(exe);
     if (want.empty()) return 0;
     const auto all = Processes();
-    uint32_t best = 0;
-    uint64_t bestAt = 0;
+    std::vector<std::pair<uint64_t, uint32_t>> tops;  // (started, pid), the oldest first
     for (const auto& [pid, info] : all) {
         if (info.exe != want) continue;
-        const uint32_t top = TopOf(pid, all);
-        if (top != pid) continue;  // a helper: its top process counts
+        if (TopOf(pid, all) != pid) continue;  // a helper: its top process counts
         const uint64_t at = StartedAt(pid);
-        if (!best || (at && (!bestAt || at < bestAt))) {
-            best = pid;
-            bestAt = at;
-        }
+        tops.push_back({at ? at : UINT64_MAX, pid});
     }
-    return best;
+    if (tops.empty()) return 0;
+    std::sort(tops.begin(), tops.end());
+    if (tops.size() == 1) return tops[0].second;
+    // Several copies (laptop test of 1.2.0, 2026-12-22: with several PowerShell
+    // windows the box listened to the oldest, not the one playing): the one with
+    // sound playing in Windows now, else one with sound at all, else the oldest.
+    // The one listened to already is kept while it is as good as any.
+    std::map<uint32_t, int> rank;
+    for (const auto& [pid, active] : SoundSessions()) {
+        int& r = rank[TopOf(pid, all)];
+        r = std::max(r, active ? 2 : 1);
+    }
+    int best = 0;
+    for (const auto& t : tops) best = std::max(best, rank[t.second]);
+    if (keep && rank[keep] == best)
+        for (const auto& t : tops)
+            if (t.second == keep) return keep;
+    for (const auto& t : tops)
+        if (rank[t.second] == best) return t.second;
+    return tops[0].second;
 }
 
 bool StartedThisProcess(uint32_t pid) {

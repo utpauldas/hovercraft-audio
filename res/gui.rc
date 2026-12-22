@@ -1,3 +1,7 @@
 #define AR_FILE_DESC "Hovercraft Audio (window)"
 #define AR_FILE_NAME "hovercraft_audio_gui.exe"
 #include "app.rc"
+
+// The hand over the empty space and while the view is dragged (dev/make-cursors.py).
+2 CURSOR "hand_open.cur"
+3 CURSOR "hand_closed.cur"

@@ -498,7 +498,7 @@
     }
 
     // W6) Boxes never moved by hand: the apps in rows of six, rows as tall as
-    // their tallest box; up to six, the one row of before. Center may go below
+    // their tallest box; up to six, the one row of before. Fit to window may go below
     // 0.3 to fit them.
     {
         const auto g = gl::AppGrid({64, 100, 64, 64, 64, 64, 80, 64}, 1, 6, 230.0f, 10.0f, 24.0f);
@@ -512,6 +512,28 @@
         CHECK(fit < 0.3f && fit >= gl::kZoomMin);
         CHECK(gl::FitZoom(1100.0f, 600.0f, 300.0f, 200.0f, 1.0f) == gl::kFitZoomMax);
         CHECK(gl::FitZoom(100.0f, 100.0f, 1e6f, 1e6f, 1.0f) == gl::kZoomMin);
+    }
+
+    // W7b) A new box never lands on another one. GitHub issue #1 (2026-12-21):
+    // "Device out" had been moved by hand to column 1; a new app's box went to
+    // column 1 as well and was drawn under it, so only its cables showed.
+    {
+        const std::vector<gl::Area> taken = {{230.0f, 10.0f, 150.0f, 64.0f}};  // the moved "Device out"
+        const gl::GridSpot at = gl::Unblocked({230.0f, 10.0f}, 150.0f, 80.0f, taken, 24.0f);
+        CHECK(at.x == 230.0f && at.y == 10.0f + 64.0f + 24.0f);
+        CHECK(!gl::Overlap({at.x, at.y, 150.0f, 80.0f}, taken[0]));
+        // Partly over it (a box moved a little) counts too.
+        const gl::GridSpot part = gl::Unblocked({200.0f, 40.0f}, 150.0f, 80.0f, taken, 24.0f);
+        CHECK(part.y == 98.0f);
+        // Free room: it stays where it was going.
+        const gl::GridSpot room = gl::Unblocked({460.0f, 10.0f}, 150.0f, 80.0f, taken, 24.0f);
+        CHECK(room.x == 460.0f && room.y == 10.0f);
+        // Several in a column: below the lowest of them it overlaps, one after the other.
+        const std::vector<gl::Area> stack = {{0.0f, 10.0f, 150.0f, 64.0f}, {0.0f, 98.0f, 150.0f, 300.0f}};
+        const gl::GridSpot low = gl::Unblocked({0.0f, 10.0f}, 150.0f, 64.0f, stack, 24.0f);
+        CHECK(low.y == 98.0f + 300.0f + 24.0f);
+        // Side by side is not over.
+        CHECK(!gl::Overlap({0.0f, 0.0f, 150.0f, 64.0f}, {150.0f, 0.0f, 150.0f, 64.0f}));
     }
 
     // W8) Connecting a program open twice: both copies get the cable, said as
@@ -608,4 +630,286 @@
         CHECK(gl::SettingsCommand(now, 48000, 0, true, false).empty());
         CHECK(gl::FramesText(480, 48000) == "480 frames (10.0 ms)" && gl::FramesText(256, 0) == "256 frames");
     }
+    // L1) Cable links (owner, 2026-12-20): linking VirtualDJ's L and R to the
+    // speakers gives each its own route at its own level; a link level adds to
+    // both; unlinking keeps the sound; the link rides along in undo and presets.
+    {
+        const std::vector<gl::Node> boxes = {App("app:virtualdj", "virtualdj", 0, {0, 1}, {0, 1}), devOut};
+        const std::vector<ar::Route> routes = {R("virtualdj/out/1-2 -> dev/out/1-2  -2")};
+        const auto cables = gl::Resolve(routes, boxes);
+        CHECK(cables.size() == 2 && cables[0].route == 0 && cables[1].route == 0);
+        const gl::Cable l = CableOf(cables, "app:virtualdj", 0, "dev:out", 0);
+        const gl::Cable r = CableOf(cables, "app:virtualdj", 1, "dev:out", 1);
+        CHECK(gl::CableKey(boxes, l) == "virtualdj/out:1>dev/out:1" && gl::CableKey(boxes, r) == "virtualdj/out:2>dev/out:2");
+        // Linked: one route each, own levels kept (L -2, R -2), then R alone to 0.
+        const auto own = gl::WithOwnLevels(boxes, routes, {l, r}, {-2.0f, -2.0f});
+        const auto t = Texts(own);
+        CHECK(own.size() == 2 && Has(t, "virtualdj/out/1 -> dev/out/1  -2") && Has(t, "virtualdj/out/2 -> dev/out/2  -2"));
+        const auto c2 = gl::Resolve(own, boxes);
+        CHECK(CableOf(c2, "app:virtualdj", 0, "dev:out", 0).route != CableOf(c2, "app:virtualdj", 1, "dev:out", 1).route);
+        // The link at -6: each cable is its own level plus the link's.
+        const auto linked = gl::WithOwnLevels(boxes, own, {CableOf(c2, "app:virtualdj", 0, "dev:out", 0), CableOf(c2, "app:virtualdj", 1, "dev:out", 1)},
+                                              {-2.0f - 6.0f, 0.0f - 6.0f});
+        const auto t2 = Texts(linked);
+        CHECK(linked.size() == 2 && Has(t2, "virtualdj/out/1 -> dev/out/1  -8") && Has(t2, "virtualdj/out/2 -> dev/out/2  -6"));
+        // Levels stay within the slider's limits.
+        const auto loud = gl::WithOwnLevels(boxes, own, {CableOf(c2, "app:virtualdj", 0, "dev:out", 0)}, {30.0f});
+        CHECK(Has(Texts(loud), "virtualdj/out/1 -> dev/out/1  12"));
+        // Kept as comment lines: the router skips them, the window reads them back.
+        std::vector<gl::Link> links(1);
+        links[0].gainDb = -6.0f;
+        links[0].members = {gl::CableKey(boxes, l), gl::CableKey(boxes, r)};
+        const std::string text = RoutesText(linked) + gl::LinksText(links);
+        std::vector<std::string> errors;
+        CHECK(ar::ParseRoutes(text, errors).size() == 2 && errors.empty());
+        const auto back = gl::ParseLinks(text);
+        CHECK(back.size() == 1 && back[0].gainDb == -6.0f && back[0].members == links[0].members);
+        CHECK(gl::LinkOf(back, "virtualdj/out:2>dev/out:2") == 0 && gl::LinkOf(back, "virtualdj/out:3>dev/out:3") == -1);
+        // An app name with spaces, and a line with one cable only, are read right.
+        const auto spaced = gl::ParseLinks("# link\t-1.5\tAbleton Live 12 Suite/out:1>dev/out:1\tAbleton Live 12 Suite/out:2>dev/out:2\r\n# link\t0\tx/out:1>dev/out:1\n");
+        CHECK(spaced.size() == 1 && spaced[0].gainDb == -1.5f && spaced[0].members[1] == "Ableton Live 12 Suite/out:2>dev/out:2");
+        // Disconnecting a linked cable takes it out; a link of one cable ends.
+        CHECK(gl::WithoutMembers(links, {"virtualdj/out:1>dev/out:1"}).empty());
+        std::vector<gl::Link> three(1);
+        three[0].members = {"a/out:1>dev/out:1", "a/out:2>dev/out:2", "a/out:3>dev/out:3"};
+        const auto two = gl::WithoutMembers(three, {"a/out:2>dev/out:2"});
+        CHECK(two.size() == 1 && two[0].members.size() == 2);
+        // The link level moves its routes even with the app closed (no cables drawn).
+        CHECK(gl::RouteKey(linked[0]) == "virtualdj/out:1>dev/out:1" && gl::RouteKey(R("virtualdj/out/1-2 -> dev/out/1-2")).empty());
+        const auto moved = gl::WithLinkLevel(linked, links[0], -6.0f, -10.0f);
+        const auto t3 = Texts(moved);
+        CHECK(Has(t3, "virtualdj/out/1 -> dev/out/1  -12") && Has(t3, "virtualdj/out/2 -> dev/out/2  -10"));
+        const auto other = gl::WithLinkLevel({R("vlc/out/1 -> dev/out/1  -3")}, links[0], -6.0f, -10.0f);
+        CHECK(other[0].gainDb == -3.0f);
+    }
+    // A refused sample rate (owner, 2026-12-20): what the window and the log say.
+    {
+        CHECK(ar::AskedRateLine("FL Studio", 44100, 48000) == "FL Studio asks for 44100 Hz; Hovercraft Audio plays at 48000 Hz.");
+        const std::string help = ar::AskedRateHelp("FL Studio", 44100, 48000);
+        CHECK(help.find("Set FL Studio to 48000 Hz") == 0 && help.find("choose 44100 Hz in Hovercraft Audio's Settings tab") != std::string::npos);
+        CHECK(gl::Num("app slot=0 name=\"FL Studio\" pid=7 state=running late=0 cycles=1 inmask=3 outmask=3 asked=44100", "asked") == 44100);
+        CHECK(gl::Num("app slot=0 name=\"FL Studio\" pid=7 state=running late=0 cycles=1 inmask=3 outmask=3", "asked") == 0);
+    }
+    // W7c) Device in at the left corner, Device out at the right corner, both at
+    // the top, apps between, no box on another (owner, 2026-12-21).
+    {
+        using LB = gl::LayoutBox;
+        auto box = [](LB::Kind k, float x, float y, float h, bool moved = false) {
+            LB b;
+            b.kind = k;
+            b.a = {x, y, 150.0f, h};
+            b.moved = moved;
+            return b;
+        };
+        auto noOverlap = [](const std::vector<LB>& v) {
+            for (size_t i = 0; i < v.size(); ++i)
+                for (size_t j = i + 1; j < v.size(); ++j)
+                    if (gl::Overlap(v[i].a, v[j].a)) return false;
+            return true;
+        };
+        auto sides = [](const std::vector<LB>& v, float top = 10.0f, bool atTop = true) {
+            const LB* in = nullptr;
+            const LB* out = nullptr;
+            for (const LB& b : v) {
+                if (b.kind == LB::DevIn) in = &b;
+                if (b.kind == LB::DevOut) out = &b;
+            }
+            for (const LB& b : v) {
+                if (in && &b != in && !(b.kind == LB::Sound && b.a.x == in->a.x) && b.a.x < in->a.x + in->a.w) return false;
+                if (out && &b != out && b.a.x + b.a.w > out->a.x) return false;
+            }
+            return !atTop || ((!in || in->a.y == top) && (!out || out->a.y == top));
+        };
+        // As the grid puts them: unchanged.
+        std::vector<LB> v = {box(LB::DevIn, 0, 10, 60), box(LB::App, 230, 10, 80), box(LB::App, 460, 10, 80), box(LB::DevOut, 690, 10, 60)};
+        gl::PlaceBoxes(v, 80, 24);
+        CHECK(v[0].a.x == 0 && v[1].a.x == 230 && v[3].a.x == 690 && noOverlap(v) && sides(v));
+        // An app moved by hand onto Device out's place: Device out goes right, never down.
+        v = {box(LB::DevIn, 0, 10, 60), box(LB::App, 230, 10, 80), box(LB::App, 700, 20, 80, true), box(LB::DevOut, 460, 10, 60)};
+        gl::PlaceBoxes(v, 80, 24);
+        CHECK(v[3].a.y == 10 && v[3].a.x == 930 && noOverlap(v) && sides(v));
+        // An app moved by hand to the far left: Device in goes left of it, its sound under it.
+        v = {box(LB::DevIn, 0, 10, 60), box(LB::App, -100, 30, 80, true), box(LB::Sound, 0, 94, 50), box(LB::DevOut, 230, 10, 60)};
+        gl::PlaceBoxes(v, 80, 24);
+        CHECK(v[0].a.x == -330 && v[0].a.y == 10 && v[2].a.x == -330 && v[2].a.y >= 94 && noOverlap(v) && sides(v));
+        // Device out moved by hand where the next app would go: the app goes below it.
+        v = {box(LB::DevIn, 0, 10, 60), box(LB::DevOut, 240, 0, 60, true), box(LB::App, 230, 10, 80)};
+        gl::PlaceBoxes(v, 80, 24);
+        CHECK(v[1].a.x == 240 && v[1].a.y == 0 && v[2].a.x == 230 && v[2].a.y == 84 && noOverlap(v));
+        // Many apps in rows, a few moved by hand: still no box on another.
+        v = {box(LB::DevIn, 0, 10, 60)};
+        for (int i = 0; i < 12; ++i) v.push_back(box(LB::App, 230.0f * (1 + i % 6), i < 6 ? 10.0f : 120.0f, 90));
+        v.push_back(box(LB::App, 470, 60, 90, true));
+        v.push_back(box(LB::App, 1400, 10, 90, true));
+        v.push_back(box(LB::DevOut, 1610, 10, 60));
+        gl::PlaceBoxes(v, 80, 24);
+        CHECK(noOverlap(v) && sides(v));
+        // Docked to what the window shows (owner, 2026-12-22): alone, Device out is
+        // at the right side, not the left; Device in at the left side; both half way
+        // down (Device in with the apps' sounds under it, as one column).
+        const gl::Area view{-20, -10, 1400, 800};
+        v = {box(LB::DevOut, 230, 10, 60)};
+        gl::PlaceBoxes(v, 80, 24, view, 12);
+        CHECK(v[0].a.x == 1218 && v[0].a.y == 360);
+        v = {box(LB::DevIn, 0, 10, 60), box(LB::Sound, 0, 94, 50), box(LB::App, 230, 10, 80), box(LB::DevOut, 460, 10, 60)};
+        gl::PlaceBoxes(v, 80, 24, view, 12);
+        CHECK(v[0].a.x == -8 && v[0].a.y == 323 && v[1].a.x == -8 && v[1].a.y == 407 && v[2].a.x == 222 && v[2].a.y == 2 &&
+              v[3].a.x == 1218 && v[3].a.y == 360 && noOverlap(v) && sides(v, 0, false));
+        // Docked, the apps go between the two, as many to a row as fit: a narrow
+        // window puts the second app under the first, Device out stays in sight.
+        v = {box(LB::DevIn, 0, 10, 60), box(LB::App, 230, 10, 80), box(LB::App, 460, 10, 80), box(LB::DevOut, 690, 10, 60)};
+        gl::PlaceBoxes(v, 80, 24, gl::Area{0, 0, 700, 400}, 12);
+        CHECK(v[1].a.x == 242 && v[1].a.y == 12 && v[2].a.x == 242 && v[2].a.y == 116 && v[3].a.x == 538 && noOverlap(v) &&
+              v[0].a.y == 170 && v[3].a.y == 170 && sides(v, 0, false));
+        // Wide: in one row, Device out at the far right.
+        gl::PlaceBoxes(v, 80, 24, gl::Area{0, 0, 1400, 400}, 12);
+        CHECK(v[1].a.y == 12 && v[2].a.y == 12 && v[2].a.x == 472 && v[3].a.x == 1238 && noOverlap(v) && sides(v, 0, false));
+        // The window looking further down the canvas: the rows start at its top too.
+        gl::PlaceBoxes(v, 80, 24, gl::Area{0, -300, 1400, 400}, 12);
+        CHECK(v[0].a.y == -130 && v[1].a.y == -288 && v[3].a.y == -130 && noOverlap(v));
+        // Too narrow even for one app: Device out right of it, never on it.
+        gl::PlaceBoxes(v, 80, 24, gl::Area{0, 0, 300, 400}, 12);
+        CHECK(noOverlap(v) && sides(v, 0, false));
+        // A window lower than a device box: it stays `margin` from the top.
+        v = {box(LB::DevOut, 0, 0, 300)};
+        gl::PlaceBoxes(v, 80, 24, gl::Area{0, 0, 700, 200}, 12);
+        CHECK(v[0].a.y == 12);
+        // Moved by hand: stays where it was put.
+        v = {box(LB::DevOut, 300, 300, 60, true)};
+        gl::PlaceBoxes(v, 80, 24, view, 12);
+        CHECK(v[0].a.x == 300 && v[0].a.y == 300);
+        // Fit to window (laptop test of 1.2.0, 2026-12-22): the largest zoom at which every
+        // box, laid out as the window lays it, is in the window. It never zoomed in.
+        auto fitsAt = [&](const std::vector<LB>& b, const gl::Fit& f, float cw, float ch, float dpi) {
+            const float s = f.zoom * dpi;
+            gl::Area w{f.x, f.y, cw / s, ch / s};
+            std::vector<LB> lay = b;
+            gl::PlaceBoxes(lay, 80, 24, w, 12 / s);
+            for (const LB& x : lay)
+                if (x.a.x < w.x - 0.5f || x.a.y < w.y - 0.5f || x.a.x + x.a.w > w.x + w.w + 0.5f || x.a.y + x.a.h > w.y + w.h + 0.5f)
+                    return false;
+            return true;
+        };
+        {
+            // One app: as big as Fit to window makes it.
+            std::vector<LB> one = {box(LB::DevIn, 0, 0, 60), box(LB::App, 0, 0, 100), box(LB::DevOut, 0, 0, 60)};
+            const gl::Fit f = gl::FitView(one, 1800, 700, 1.25f, 80, 24, 12);
+            CHECK(f.zoom == gl::kFitZoomMax && fitsAt(one, f, 1800, 700, 1.25f));
+            // Five apps of 32 channels in a big window: all in, and no bigger zoom would do.
+            std::vector<LB> five = {box(LB::DevIn, 0, 0, 60), box(LB::DevOut, 0, 0, 60)};
+            for (int i = 0; i < 5; ++i) five.push_back(box(LB::App, 0, 0, 583));
+            const gl::Fit g = gl::FitView(five, 1800, 700, 1.25f, 80, 24, 12);
+            CHECK(g.zoom > 0.6f && fitsAt(five, g, 1800, 700, 1.25f));
+            CHECK(!fitsAt(five, {g.zoom * 1.06f, g.x, g.y}, 1800, 700, 1.25f));
+            // A box placed by hand far off: still in.
+            five.push_back(box(LB::App, 3000, 2000, 100, true));
+            const gl::Fit h = gl::FitView(five, 1800, 700, 1.25f, 80, 24, 12);
+            CHECK(fitsAt(five, h, 1800, 700, 1.25f) || h.zoom == gl::kZoomMin);
+        }
+        {
+            // The empty space (owner, 2026-12-22): the hand moves the view; Ctrl draws
+            // a box (Ctrl+Shift adds); turned off, the hand only.
+            using EP = gl::EmptyPress;
+            CHECK(gl::OnEmptyPress(false, false, false) == EP::Hand);
+            CHECK(gl::OnEmptyPress(false, true, false) == EP::Hand);
+            CHECK(gl::OnEmptyPress(true, false, false) == EP::Box);
+            CHECK(gl::OnEmptyPress(true, true, false) == EP::BoxAdd);
+            CHECK(gl::OnEmptyPress(true, false, true) == EP::Hand);
+            CHECK(gl::HandCursor(true, false, false) == 2 && gl::HandCursor(true, true, true) == 2);
+            CHECK(gl::HandCursor(false, true, false) == 1);
+            CHECK(gl::HandCursor(false, true, true) == 0 && gl::HandCursor(false, false, false) == 0);
+        }
+        {
+            // Center (owner, 2026-12-22: Center and Fit to window, both): the same
+            // zoom, the boxes moved by hand in the middle of the window.
+            std::vector<LB> v = {box(LB::DevIn, 0, 0, 60), box(LB::App, 0, 0, 100), box(LB::DevOut, 0, 0, 60)};
+            const gl::ViewAt stay = gl::CenterView(v, 1000, 600, 1.0f, 1.0f, {30, 40});
+            CHECK(stay.x == 30 && stay.y == 40);  // none moved: they keep to the window already
+            v.push_back(box(LB::App, 1000, 800, 300, true));  // 150 wide (as box() makes them), 300 high
+            const gl::ViewAt c = gl::CenterView(v, 1000, 600, 1.0f, 1.0f, {0, 0});
+            CHECK(c.x + 500 == v.back().a.x + v.back().a.w / 2 && c.y + 300 == 950);
+            // At zoom 2 and a scale of 1.25 the window shows 400 x 240 of the world.
+            const gl::ViewAt z = gl::CenterView(v, 1000, 600, 2.0f, 1.25f, {0, 0});
+            CHECK(z.x + 200 == v.back().a.x + v.back().a.w / 2 && z.y + 120 == 950);
+            // Two moved: the middle of both.
+            v.push_back(box(LB::DevOut, 3000, 100, 60, true));
+            const gl::ViewAt two = gl::CenterView(v, 1000, 600, 1.0f, 1.0f, {0, 0});
+            CHECK(two.x + 500 == (1000 + 3000 + v.back().a.w) / 2 && two.y + 300 == (100 + 1100) / 2);
+        }
+    }
+    // An app that asks about one rate, is told no and closes without buffers
+    // (FL Studio, laptop test 2026-12-22): that rate is told; listing several, or
+    // playing, is not.
+    {
+        CHECK(ar::RateToTell(false, false, {44100}) == 44100);
+        CHECK(ar::RateToTell(false, false, {44100, 44100}) == 44100);
+        CHECK(ar::RateToTell(true, false, {44100}) == 0 && ar::RateToTell(false, true, {44100}) == 0);
+        CHECK(ar::RateToTell(false, false, {}) == 0);
+        CHECK(ar::RateToTell(false, false, {44100, 88200, 96000}) == 0);
+        // butt tries ten rates, one driver opening each, then plays at the router's:
+        // nothing said (laptop test of 1.2.0, 2026-12-22). FL Studio asks once and
+        // gives up: said after the wait, with the rate it asked for.
+        {
+            std::vector<ar::AskWait> w, tell;
+            uint64_t t = 1000;
+            for (uint32_t hz : {8000u, 11025u, 44100u, 96000u}) ar::AskAdd(w, "butt", hz, t++);
+            CHECK(w.size() == 1 && w[0].rate == 8000 && w[0].at == 1003);
+            ar::AskStep(w, {}, 2000, tell);
+            CHECK(w.size() == 1 && tell.empty());
+            ar::AskStep(w, {"butt"}, 2200, tell);
+            CHECK(w.empty() && tell.empty());
+            ar::AskAdd(w, "FL64", 44100, 5000);
+            ar::AskStep(w, {"butt"}, 7999, tell);
+            CHECK(w.size() == 1 && tell.empty());
+            ar::AskStep(w, {"butt"}, 8000, tell);
+            CHECK(w.empty() && tell.size() == 1 && tell[0].app == "FL64" && tell[0].rate == 44100);
+        }
+        uint32_t rate = 0;
+        std::string app;
+        CHECK(ar::ParseAsked("44100 FL64", rate, app) && rate == 44100 && app == "FL64");
+        CHECK(ar::ParseAsked("44100 FL \"Studio\"", rate, app) && app == "FL 'Studio'");
+        CHECK(!ar::ParseAsked("44100", rate, app) && !ar::ParseAsked("x44100 FL", rate, app) &&
+              !ar::ParseAsked("100 FL", rate, app) && !ar::ParseAsked("99999999 FL", rate, app) &&
+              !ar::ParseAsked("44100 " + std::string(65, 'a'), rate, app));
+    }
+    // The right-drag's message goes with its cables (laptop test, 2026-12-22).
+    {
+        gl::MessageLine m;
+        m = "2 cables chosen. Disconnect, Delete or right-click one of them.";
+        CHECK(gl::ChosenCablesSaid(m));
+        m = "Disconnected 2 cables.";
+        CHECK(!gl::ChosenCablesSaid(m));
+        m = "The line crossed no cable.";
+        CHECK(!gl::ChosenCablesSaid(m));
+    }
+    // The names people know on the boxes (laptop test, 2026-12-22).
+    {
+        CHECK(gl::ShownAppName("FL64") == "FL Studio" && gl::ShownAppName("reaper") == "REAPER" &&
+              gl::ShownAppName("BitwigAudioEngine-X64-AVX2") == "Bitwig Studio" && gl::ShownAppName("virtualdj") == "VirtualDJ" &&
+              gl::ShownAppName("mixxx") == "Mixxx");
+        CHECK(gl::ShownAppName("Ableton Live 12 Suite") == "Ableton Live 12 Suite" && gl::ShownAppName("Traktor DJ") == "Traktor DJ" &&
+              gl::ShownAppName("flapper") == "flapper");
+    }
+    // A level (owner, 2026-12-22, the new look): the slider follows the mouse's
+    // movement, never jumps to it; the number is typed in its own box.
+    {
+        CHECK(gl::LevelFromDrag(-6.0f, 0.0f, 200.0f) == -6.0f);
+        CHECK(std::fabs(gl::LevelFromDrag(-6.0f, 50.0f, 200.0f) - 12.0f) < 1e-4f);   // a quarter of 72 dB
+        CHECK(gl::LevelFromDrag(-6.0f, 1000.0f, 200.0f) == gl::kLevelMax && gl::LevelFromDrag(-6.0f, -1000.0f, 200.0f) == gl::kLevelMin);
+        CHECK(gl::LevelFromDrag(-6.0f, 30.0f, 0.0f) == -6.0f);
+        CHECK(gl::LevelShare(gl::kLevelMin) == 0.0f && gl::LevelShare(gl::kLevelMax) == 1.0f && gl::LevelShare(99.0f) == 1.0f);
+        float db = 1.0f;
+        CHECK(gl::ParseLevel("-6", db) && db == -6.0f);
+        CHECK(gl::ParseLevel("  -7.5 dB", db) && db == -7.5f);
+        CHECK(gl::ParseLevel("+3db", db) && db == 3.0f);
+        CHECK(gl::ParseLevel("-6,5", db) && db == -6.5f);
+        CHECK(gl::ParseLevel("20", db) && db == gl::kLevelMax && gl::ParseLevel("-100 dB", db) && db == gl::kLevelMin);
+        db = 1.0f;
+        CHECK(!gl::ParseLevel("", db) && !gl::ParseLevel("dB", db) && !gl::ParseLevel("loud", db) && !gl::ParseLevel("-6 x", db) &&
+              !gl::ParseLevel("nan", db) && db == 1.0f);
+        CHECK(std::string(gl::LevelTip(R("Live/out/1-2 -> dev/out/1-2"), 1)).find("type a number in the box") != std::string::npos);
+    }
+    // The window opens at a zoom where the boxes read well (owner, 2026-12-22).
+    CHECK(gl::StartZoom(0.4f) == gl::kStartZoom && gl::StartZoom(1.0f) == 1.05f && gl::StartZoom(1.8f) == 1.8f &&
+          gl::StartZoom(9.0f) == gl::kZoomMax);
 }

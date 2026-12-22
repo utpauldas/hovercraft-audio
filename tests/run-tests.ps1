@@ -136,6 +136,8 @@ try {
 
     "1. The driver as an app sees it"
     $r = Result (Start-TestHost @('--name', 'TestInfo', '--info', '--seconds', '0'))
+    $old = @(& (Join-Path $Root 'dev\check-icon.ps1') -Programs $RouterExe, (Join-Path $Bin 'hovercraft_audio_gui.exe'))
+    Check 'the programs carry the icon as it is now' ($old.Count -eq 0) ($old -join ', ')
     Check 'driver name' ($r.driver_name -eq 'Hovercraft (dev)') $r.driver_name
     Check '32 inputs and 32 outputs' ($r.inputs -eq '32' -and $r.outputs -eq '32') "$($r.inputs)/$($r.outputs)"
     Check 'buffer is the router''s 128' ($r.buffer_pref -eq '128' -and $r.buffer_min -eq '128' -and $r.buffer_max -eq '128')
@@ -451,6 +453,36 @@ try {
         Check 'a) the driver did not start a router' ($during -eq 0 -and $after -eq 0) "routers running: during=$during after=$after"
     }
 
+    Step 'a2)' {
+        # SynthMaster (GitHub issue #1, 2026-12-22): "Unsupported ASIO channel type!"
+        # with 32-bit float. An app that takes whole numbers only gets them (ASIO
+        # type 18, Int32LSB); any other app floats as before (19, Float32LSB).
+        $i = Result (Start-TestHost @('--name', 'SynthMaster3', '--info'))
+        $j = Result (Start-TestHost @('--name', 'TestFloat', '--info'))
+        Check 'a2) ...16 channels a side named to sort in order (In 01 ... Out 16); others 32 (Out 32)' ($i.in1_name -eq 'In 01' -and $i.out_last_name -eq 'Out 16' -and $j.in1_name -eq 'In 1' -and $j.out_last_name -eq 'Out 32') "SynthMaster3: $($i.in1_name) .. $($i.out_last_name); TestFloat: $($j.in1_name) .. $($j.out_last_name)"
+        $w = Result (Start-TestHost @('--name', 'SynthMaster3', '--send', '1', '--recv', '1', '--seconds', '3'))
+        $f = Result (Start-TestHost @('--name', 'TestFloat', '--seconds', '1'))
+        Check 'a2) SynthMaster gets whole-number samples (ASIO type 18), another app floats (19)' ($w.sample_type -eq '18' -and $f.sample_type -eq '19') "SynthMaster3: $($w.sample_type), TestFloat: $($f.sample_type)"
+        Check 'a2) ...straight to the device and back: sample-exact, one buffer' ($w.recv_locked -eq '1' -and $w.recv_errors -eq '0' -and $w.recv_bad -eq '0' -and $w.delay_min -eq '128') (Brief $w)
+        Start-Router @('--loopback')
+        Set-Routes "SynthMaster3/out/1 -> dev/out/1`ndev/in/1 -> SynthMaster3/in/1"
+        $r = Result (Start-TestHost @('--name', 'SynthMaster3', '--send', '1', '--recv', '1', '--seconds', '3'))
+        Check 'a2) ...through the router to the device and back: sample-exact, one buffer' ($r.clock_source -eq 'Hovercraft Audio cables' -and $r.recv_locked -eq '1' -and $r.recv_errors -eq '0' -and $r.recv_bad -eq '0' -and $r.delay_min -eq '128') (Brief $r)
+        Check 'a2) ...every cycle' (Test-Near $r 0.03) (Brief $r)
+        # Between it and an app that floats, both ways (the one sending plays the
+        # longer: the one listening hears it from its first sample to its last).
+        Set-Routes "SynthMaster3/out/1 -> TestFloat/in/1"
+        $a = Start-TestHost @('--name', 'SynthMaster3', '--send', '1', '--seconds', '5')
+        Start-Sleep -Milliseconds 700
+        $rb = Result (Start-TestHost @('--name', 'TestFloat', '--recv', '1', '--seconds', '3')); $null = Result $a
+        Check 'a2) ...into an app that floats: sample-exact, one buffer' ($rb.recv_locked -eq '1' -and $rb.recv_errors -eq '0' -and $rb.recv_bad -eq '0' -and $rb.delay_min -eq '128') (Brief $rb)
+        Set-Routes "TestFloat/out/2 -> SynthMaster3/in/2"
+        $b = Start-TestHost @('--name', 'TestFloat', '--send', '2', '--seconds', '5')
+        Start-Sleep -Milliseconds 700
+        $ra = Result (Start-TestHost @('--name', 'SynthMaster3', '--recv', '2', '--seconds', '3')); $null = Result $b
+        Check 'a2) ...and from it: sample-exact, one buffer' ($ra.recv_locked -eq '1' -and $ra.recv_errors -eq '0' -and $ra.recv_bad -eq '0' -and $ra.delay_min -eq '128') (Brief $ra)
+    }
+
     Step 'b)' {
         $h = Start-TestHost @('--name', 'TestMove', '--restart-on-reset', 'full', '--seconds', '8')
         Start-Sleep -Milliseconds 2000
@@ -563,6 +595,25 @@ try {
         Stop-Router
         $r = Result (Start-TestHost @('--name', 'TestRate', '--set-rate', '44100', '--seconds', '0'))
         Check 'i) ...nor straight to the device' ($r.first_clock_source -like 'Direct:*' -and $null -ne $r.set_rate_result -and $r.set_rate_result -ne '0' -and $r.rate_after -eq '48000') "set_rate_result=$($r.set_rate_result) rate_after=$($r.rate_after) $(Brief $r)"
+    }
+
+    Step 'i2)' {
+        # An app that tries rate after rate, opening the driver once for each, and then
+        # plays at the router's (butt, through PortAudio): no warning and no line in the
+        # window. One that asks for one rate and gives up (FL Studio): told, after the
+        # wait (laptop test of 1.2.0, 2026-12-22: butt left ten warnings and a line).
+        Start-Router @()
+        foreach ($hz in 8000, 44100, 96000) { $null = Result (Start-TestHost @('--name', 'TestProbe', '--only-ask', "$hz")) }
+        $play = Start-TestHost @('--name', 'TestProbe', '--seconds', '3')
+        $null = Result (Start-TestHost @('--name', 'TestGiveUp', '--only-ask', '44100'))
+        $null = Result $play
+        Start-Sleep -Milliseconds 4000
+        $log = Ctl 'log 0'
+        $st = Ctl 'status'
+        Check 'i2) an app that tries several rates, then plays: no warning in the Log' ($log -notmatch 'TestProbe asks for') ((@($log -split "`n" | Where-Object { $_ -match 'asks for' }) -join ' | '))
+        Check 'i2) ...and no line about it in the window' ($st -notmatch 'ask app="TestProbe"') $st
+        Check 'i2) one that asks for one rate and gives up: told in the Log and the window' ($log -match 'TestGiveUp asks for 44100 Hz' -and $st -match 'ask app="TestGiveUp" rate=44100') ((@($log -split "`n" | Where-Object { $_ -match 'asks for' }) -join ' | ') + ' || ' + $st)
+        Stop-Router
     }
 
     Step 'j)' {
@@ -1076,6 +1127,40 @@ try {
             Check '17) ...capture del takes it away' ($del -match '^ok' -and $st3 -notmatch 'sound slot=') "$del | $st3"
         } finally {
             if (-not $tone.HasExited) { $tone | Stop-Process -Force }
+            Remove-Item -LiteralPath (Join-Path $State 'sounds.txt') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Step '17b)' {
+        # Two copies of one program, the older one silent, the newer one playing:
+        # the box listens to the one playing (laptop test of 1.2.0, 2026-12-22: with
+        # several PowerShell windows it listened to the oldest).
+        $probe = Join-Path $Bin 'loopback_probe.exe'
+        Start-Router @()
+        Set-Routes ''
+        $quiet = Start-Process -FilePath $probe -ArgumentList 'wait', '20' -PassThru -WindowStyle Hidden
+        Start-Sleep -Milliseconds 400
+        $tone = Start-Process -FilePath $probe -ArgumentList 'tone', '20', '0.001' -PassThru -WindowStyle Hidden
+        try {
+            $list = ''
+            for ($i = 0; $i -lt 30 -and $list -notmatch 'app="?loopback_probe'; $i++) {
+                Start-Sleep -Milliseconds 200
+                $list = Ctl 'sounds'
+            }
+            if ($list -notmatch 'app="?loopback_probe') {
+                Check 'skipped: 17b) no Windows playback device here (or Windows older than 10 2004)' $true
+                return
+            }
+            $add = (& $Ctl capture add loopback_probe 2>&1) -join ' '
+            $st = ''
+            for ($i = 0; $i -lt 40 -and $st -notmatch 'name="loopback_probe"[^\r\n]*state="plays"'; $i++) {
+                Start-Sleep -Milliseconds 200
+                $st = Ctl 'status'
+            }
+            Check '17b) two copies of one program: the box listens to the one playing' ($add -match '^ok' -and $st -match "sound slot=0 name=`"loopback_probe`" pid=$($tone.Id) state=`"plays`"") "quiet=$($quiet.Id) tone=$($tone.Id) | $st"
+            $null = (& $Ctl capture del loopback_probe 2>&1)
+        } finally {
+            foreach ($p in $quiet, $tone) { if (-not $p.HasExited) { $p | Stop-Process -Force } }
             Remove-Item -LiteralPath (Join-Path $State 'sounds.txt') -Force -ErrorAction SilentlyContinue
         }
     }

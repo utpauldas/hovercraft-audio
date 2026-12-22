@@ -23,9 +23,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "device.h"
@@ -607,6 +611,11 @@ public:
                 inError_ = capErr.empty() ? "no capture service" : capErr;
                 SafeRelease(capture_);
                 in_.Close();
+                // Taken by another program for a moment (Mixxx looking at its
+                // devices took it as the router opened again: laptop test of 1.1.0,
+                // 2026-12-22), it stayed missing for good. Looked at again now and
+                // then, off the clock thread; free again: opened again with it.
+                StartMicWatch(cfg.captureId, out_.rate);
             }
         }
         // Following Windows' default device (the router always does; the driver
@@ -734,6 +743,48 @@ public:
     }
 
     bool NeedsReopen() const override { return reopen_.load() != 0 || (watch_ && watch_->Changed() != 0); }
+
+    // The microphone could not be had: looked at again after 5, 10, 20, 40 s and
+    // then every minute, on a thread of its own (opening a device takes a while).
+    void StartMicWatch(const std::wstring& id, uint32_t rate) {
+        StopMicWatch();
+        micStop_ = false;
+        micThread_ = std::thread([this, id, rate] {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            IMMDeviceEnumerator* en = nullptr;
+            CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                             reinterpret_cast<void**>(&en));
+            int wait = 5;
+            while (en) {
+                {
+                    std::unique_lock<std::mutex> l(micMu_);
+                    if (micCv_.wait_for(l, std::chrono::seconds(wait), [this] { return micStop_; })) break;
+                }
+                Stream probe;
+                std::string err;
+                const bool free = probe.OpenSharedAt(en, eCapture, id, rate, err);
+                probe.Close();
+                if (free) {
+                    reopen_.fetch_or(kInputBack);
+                    SetEvent(out_.event);  // (wakes the clock thread's wait)
+                    break;
+                }
+                wait = std::min(wait * 2, 60);
+            }
+            SafeRelease(en);
+            CoUninitialize();
+        });
+    }
+
+    void StopMicWatch() {
+        if (!micThread_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> l(micMu_);
+            micStop_ = true;
+        }
+        micCv_.notify_all();
+        micThread_.join();
+    }
     std::string ReopenReason() const override {
         const uint32_t why = reopen_.load(), def = watch_ ? watch_->Changed() : 0;
         std::string s;
@@ -741,6 +792,7 @@ public:
         if (def & 1) add("Windows' default output changed");
         if (def & 2) add("Windows' default input changed");
         if (why & kOutputGone) add("the output device went away or changed (unplugged, or a new format)");
+        if (why & kInputBack) add("the microphone can be used again (another program had it)");
         if (why & kInputGone) {
             const long hr = inHr_.load();
             add(hr ? "the input device went away or changed (" + Hex(hr) + ")" : "the input stopped giving sound");
@@ -795,7 +847,7 @@ public:
     }
 
 private:
-    static constexpr uint32_t kOutputGone = 1, kInputGone = 2;  // reopen_ bits
+    static constexpr uint32_t kOutputGone = 1, kInputGone = 2, kInputBack = 4;  // reopen_ bits
 
     bool OutputFailed(HRESULT hr) {
         if (DeviceGone(hr)) reopen_.fetch_or(kOutputGone);
@@ -803,6 +855,7 @@ private:
     }
 
     void Close() {
+        StopMicWatch();  // (before the output's event it may set goes)
         if (watch_) {
             // No call of it runs after this returns.
             if (en_) en_->UnregisterEndpointNotificationCallback(watch_);
@@ -832,6 +885,10 @@ private:
     DefaultWatch* watch_ = nullptr;      // Windows' default device, when it is followed
     std::atomic<uint32_t> reopen_{0};    // kOutputGone / kInputGone
     std::atomic<long> inHr_{0};          // why the input failed (0: it stopped giving sound)
+    std::thread micThread_;              // StartMicWatch
+    std::mutex micMu_;
+    std::condition_variable micCv_;
+    bool micStop_ = false;
 };
 
 }  // namespace

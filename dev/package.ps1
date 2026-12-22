@@ -79,6 +79,9 @@ foreach ($exe in 'hovercraft_audio.exe', 'hovercraft_audio_gui.exe', 'hovercraft
     $v = (Get-Item (Join-Path $build "bin\$exe")).VersionInfo.FileVersion
     if ($v -ne $version) { throw "$exe says version '$v' in its Properties, res\version.h says $version" }
 }
+# ...and carries the icon as it is now.
+$old = @(& (Join-Path $PSScriptRoot 'check-icon.ps1') -Programs @('hovercraft_audio.exe', 'hovercraft_audio_gui.exe', 'hovercraft_audio_setup.exe' | ForEach-Object { Join-Path $build "bin\$_" }))
+if ($old.Count) { throw "not the icon in res\hovercraft_audio.ico: $($old -join ', ') (build with -Clean)" }
 $dist = Join-Path $Root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $out = Join-Path $dist "HovercraftAudio-Setup-$version.exe"

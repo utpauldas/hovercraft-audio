@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -37,9 +39,11 @@
 
 #include "gui_logic.h"
 #include "imgui.h"
+#include "imgui_internal.h"  // (ImTextCharFromUtf8: the capitals)
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "pipe.h"
+#include "rates.h"
 #include "routes.h"
 #include "state.h"
 #include "version.h"
@@ -84,6 +88,13 @@ struct AppInfo {
     std::string name, state;
     long long late = 0;
     unsigned inMask = 0, outMask = 0;  // the channels the app has turned on
+    unsigned asked = 0;                // a sample rate it asked for and did not get (0: none)
+};
+
+// An app that asked for another rate and closed the driver (the router's "ask" line).
+struct AskInfo {
+    std::string app;
+    unsigned rate = 0;
 };
 
 struct DeviceChoice {
@@ -116,6 +127,7 @@ struct RouterState {
     long long glitchesRecent = 0; // in about the last 10 s
     std::vector<std::pair<ULONGLONG, long long>> glitchHistory;
     std::vector<AppInfo> apps;
+    std::vector<AskInfo> asks;
     std::vector<ar::gui::SoundBoxInfo> sounds;  // apps' own sound from Windows, as boxes ("sound slot=" lines)
     std::vector<ar::Route> routes;
     std::vector<float> peakDevIn, peakDevOut;
@@ -179,6 +191,7 @@ void Refresh(RouterState& s) {
     const std::string st = QuickCall("status");
     s.up = !st.empty();
     s.apps.clear();
+    s.asks.clear();
     s.sounds.clear();
     if (!s.up) {
         // Nothing plays through it now: no meter stays lit from its last
@@ -232,7 +245,10 @@ void Refresh(RouterState& s) {
             a.late = Num(line, "late");
             a.inMask = static_cast<unsigned>(std::strtoul(Field(line, "inmask").c_str(), nullptr, 10));
             a.outMask = static_cast<unsigned>(std::strtoul(Field(line, "outmask").c_str(), nullptr, 10));
+            a.asked = static_cast<unsigned>(Num(line, "asked"));
             s.apps.push_back(a);
+        } else if (line.rfind("ask ", 0) == 0) {
+            s.asks.push_back({Field(line, "app"), static_cast<unsigned>(Num(line, "rate"))});
         } else if (ar::gui::SoundLine(line, sound)) {
             s.sounds.push_back(sound);
         }
@@ -298,30 +314,67 @@ void Refresh(RouterState& s) {
 }
 
 // ---------------------------------------------------------------------------
-// Themes: Harmony+'s five, Slate · Pink first.
+// The look: the website's two (owner, 2026-12-22: "the website's dark mode,
+// and its other one"). Dark and light, as on hovercraftaudio.com: ink on paper,
+// thin lines, capitals with room between the letters on the buttons. It follows
+// Windows' own dark or light setting until the round button at the top picks one.
 
 struct Theme {
     const char* name;
-    unsigned bg, accent, onAccent, lit, big, text, label, hint, well, block, muted;
+    bool dark;
+    unsigned bg, accent, onAccent, lit, big, text, label, hint, well, block, muted, line, hover, warn, bad;
 };
 
 const Theme kThemes[] = {
-    {"Slate \xC2\xB7 Pink", 0x232323, 0xf8b6d3, 0x2e1a26, 0x48e4f6, 0xbad8e4, 0xe8eef2, 0xc4ccd4, 0xa4a8b4, 0x16161c, 0x2c2c34, 0x4a4a56},
-    {"Grey \xC2\xB7 Amber", 0x232323, 0xffb400, 0x2a1f00, 0xffd04a, 0xffb400, 0xe6e6e6, 0xbcbcbc, 0xa6a6a6, 0x161616, 0x2e2e2e, 0x4c4c4c},
-    {"Black \xC2\xB7 Amber", 0x0a0a0a, 0xffb400, 0x2a1f00, 0xffd04a, 0xffb400, 0xe6e6e6, 0xbcbcbc, 0x9a9a9a, 0x161616, 0x1e1e1e, 0x3a3a3a},
-    {"Grey \xC2\xB7 White", 0x232323, 0xf2f2f2, 0x1a1a1a, 0x48e4f6, 0xf2f2f2, 0xe6e6e6, 0xbcbcbc, 0xa6a6a6, 0x161616, 0x2e2e2e, 0x4c4c4c},
-    {"Black \xC2\xB7 White", 0x0a0a0a, 0xf2f2f2, 0x1a1a1a, 0x48e4f6, 0xf2f2f2, 0xe6e6e6, 0xbcbcbc, 0x9a9a9a, 0x161616, 0x1e1e1e, 0x3a3a3a},
+    // name     dark   bg        accent    onAccent  lit       big       text      label     hint      well      block     muted     line      hover     warn      bad
+    {"Dark",  true,  0x1d1d22, 0xf1f1f3, 0x1d1d22, 0xf1f1f3, 0xf1f1f3, 0xf1f1f3, 0xc4c4cc, 0x9b9ba4, 0x1d1d22, 0x2a2a31, 0x4a4a50, 0xbcbcbf, 0x2a2a31, 0xffb400, 0xff6b6b},
+    {"Light", false, 0xe8e8e4, 0x141414, 0xe8e8e4, 0x141414, 0x141414, 0x141414, 0x3f3f3c, 0x5f5f5b, 0xe8e8e4, 0xf3f3ef, 0xb9b9b5, 0x343433, 0xdcdcd6, 0x8a5a00, 0xb42318},
 };
 int g_theme = 0;
+int g_look = 0;              // 0: as Windows is set, 1: dark, 2: light (the round button; kept in the ini)
+bool g_lookChanged = false;  // applied before the next frame (the main loop)
+HWND g_hwnd = nullptr;
+float g_dpi = 1.0f;          // the screen's scale, for what is drawn by hand
+ImFont* g_bold = nullptr;
 const Theme& T() { return kThemes[g_theme]; }
+
+// Windows' "app mode" (Settings > Personalization > Colors): light or dark.
+bool WindowsIsLight() {
+    DWORD v = 0, size = sizeof v;
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS &&
+           v != 0;
+}
+
+void ResolveTheme() { g_theme = g_look == 1 ? 0 : g_look == 2 ? 1 : (WindowsIsLight() ? 1 : 0); }
+
+// The window's own title bar in the same colours (Windows 11; Windows 10 takes
+// only dark or light).
+void TitleBarLook() {
+    if (!g_hwnd) return;
+    using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static const auto set = reinterpret_cast<SetAttr>(
+        reinterpret_cast<void*>(GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmSetWindowAttribute")));
+    if (!set) return;
+    const Theme& t = T();
+    const BOOL dark = t.dark;
+    set(g_hwnd, 20, &dark, sizeof dark);  // DWMWA_USE_IMMERSIVE_DARK_MODE
+    auto ref = [](unsigned rgb) { return static_cast<COLORREF>(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)); };
+    const COLORREF caption = ref(t.bg), text = ref(t.text), border = ref(t.muted);
+    set(g_hwnd, 35, &caption, sizeof caption);  // DWMWA_CAPTION_COLOR
+    set(g_hwnd, 36, &text, sizeof text);        // DWMWA_TEXT_COLOR
+    set(g_hwnd, 34, &border, sizeof border);    // DWMWA_BORDER_COLOR
+}
 
 ImVec4 Col(unsigned rgb, float a = 1.0f) {
     return ImVec4(((rgb >> 16) & 0xff) / 255.0f, ((rgb >> 8) & 0xff) / 255.0f, (rgb & 0xff) / 255.0f, a);
 }
 ImU32 U32(unsigned rgb, float a = 1.0f) { return ImGui::GetColorU32(Col(rgb, a)); }
 
-// Problems in red, warnings in amber (the Log, its tab, the device warning).
-const unsigned kRed = 0xff5c5c, kAmber = 0xffb400;
+// Problems in red, warnings in amber (the Log, its tab, the device warning):
+// darker in the light look, to be read on its paper.
+unsigned Red() { return T().bad; }
+unsigned Amber() { return T().warn; }
 
 // --layout-check <file>: the window drawn a few times, hidden, from a made-up
 // state (the chosen ASIO interface cannot start), and where things landed
@@ -339,43 +392,150 @@ void ApplyTheme() {
     c[ImGuiCol_WindowBg] = Col(t.bg);
     c[ImGuiCol_ChildBg] = Col(t.bg);
     c[ImGuiCol_PopupBg] = Col(t.block);
-    c[ImGuiCol_Border] = Col(t.muted);
+    c[ImGuiCol_Border] = Col(t.line);  // (fields and menus; the cables' and the Log's frames take t.muted)
+    c[ImGuiCol_BorderShadow] = Col(t.bg, 0.0f);
     c[ImGuiCol_Text] = Col(t.text);
     c[ImGuiCol_TextDisabled] = Col(t.hint);
     c[ImGuiCol_FrameBg] = Col(t.well);
-    c[ImGuiCol_FrameBgHovered] = Col(t.block);
-    c[ImGuiCol_FrameBgActive] = Col(t.block);
-    c[ImGuiCol_Button] = Col(t.bg);
-    c[ImGuiCol_ButtonHovered] = Col(t.block);
-    c[ImGuiCol_ButtonActive] = Col(t.accent, 0.35f);
-    c[ImGuiCol_Header] = Col(t.accent, 0.25f);
-    c[ImGuiCol_HeaderHovered] = Col(t.accent, 0.35f);
-    c[ImGuiCol_HeaderActive] = Col(t.accent, 0.45f);
-    c[ImGuiCol_SliderGrab] = Col(t.lit);
-    c[ImGuiCol_SliderGrabActive] = Col(t.accent);
+    c[ImGuiCol_FrameBgHovered] = Col(t.hover);
+    c[ImGuiCol_FrameBgActive] = Col(t.hover);
+    c[ImGuiCol_Button] = Col(t.well);
+    c[ImGuiCol_ButtonHovered] = Col(t.hover);
+    c[ImGuiCol_ButtonActive] = Col(t.muted);
+    c[ImGuiCol_Header] = Col(t.hover);
+    c[ImGuiCol_HeaderHovered] = Col(t.hover);
+    c[ImGuiCol_HeaderActive] = Col(t.muted);
+    c[ImGuiCol_CheckMark] = Col(t.text);
+    c[ImGuiCol_SliderGrab] = Col(t.text);
+    c[ImGuiCol_SliderGrabActive] = Col(t.text);
     c[ImGuiCol_Separator] = Col(t.muted);
+    c[ImGuiCol_SeparatorHovered] = Col(t.line);
+    c[ImGuiCol_SeparatorActive] = Col(t.line);
+    c[ImGuiCol_ScrollbarBg] = Col(t.bg, 0.0f);
+    c[ImGuiCol_ScrollbarGrab] = Col(t.muted);
+    c[ImGuiCol_ScrollbarGrabHovered] = Col(t.line);
+    c[ImGuiCol_ScrollbarGrabActive] = Col(t.line);
+    c[ImGuiCol_TextSelectedBg] = Col(t.lit, 0.22f);
+    c[ImGuiCol_PlotHistogram] = Col(t.text);
+    c[ImGuiCol_ModalWindowDimBg] = Col(0x000000, t.dark ? 0.55f : 0.35f);
+    // (Dear ImGui's own blue nowhere: a question's title bar was blue.)
+    c[ImGuiCol_TitleBg] = Col(t.block);
+    c[ImGuiCol_TitleBgActive] = Col(t.block);
+    c[ImGuiCol_TitleBgCollapsed] = Col(t.block);
+    c[ImGuiCol_ResizeGrip] = Col(t.muted);
+    c[ImGuiCol_ResizeGripHovered] = Col(t.line);
+    c[ImGuiCol_ResizeGripActive] = Col(t.line);
+    c[ImGuiCol_InputTextCursor] = Col(t.text);
+    c[ImGuiCol_TextLink] = Col(t.text);
+    c[ImGuiCol_NavCursor] = Col(t.text);
+    c[ImGuiCol_DragDropTarget] = Col(t.text);
+    c[ImGuiCol_PlotHistogramHovered] = Col(t.text);
+    c[ImGuiCol_PlotLines] = Col(t.label);
+    c[ImGuiCol_PlotLinesHovered] = Col(t.text);
     s.WindowRounding = 0.0f;
-    s.ChildRounding = 7.0f;
-    s.FrameRounding = 5.0f;
-    s.PopupRounding = 5.0f;
-    s.GrabRounding = 5.0f;
+    s.ChildRounding = 4.0f;
+    s.FrameRounding = 4.0f;
+    s.PopupRounding = 4.0f;
+    s.GrabRounding = 4.0f;
     s.FrameBorderSize = 1.0f;
     s.ChildBorderSize = 1.0f;
+    s.PopupBorderSize = 1.0f;
+    s.WindowPadding = ImVec2(20.0f, 14.0f);
+    s.FramePadding = ImVec2(10.0f, 7.0f);
+    s.ItemSpacing = ImVec2(10.0f, 8.0f);
+    s.ItemInnerSpacing = ImVec2(6.0f, 6.0f);
+    s.ScrollbarSize = 12.0f;
 }
 
-// A Harmony+ pill: outlined when off, filled with the accent when on.
+// What a label shows (Dear ImGui's "##id" part left out), and in capitals.
+std::string Shown(const char* label) {
+    const char* h = std::strstr(label, "##");
+    return h ? std::string(label, h) : std::string(label);
+}
+std::string Upper(std::string s) {
+    for (char& c : s)
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return s;
+}
+
+// Capitals with room between the letters, as on the website's buttons and menu:
+// drawn letter by letter (Dear ImGui has no letter spacing). px: on screen.
+float CapsW(const std::string& s, float px, float spacing) {
+    ImFont* f = g_bold ? g_bold : ImGui::GetFont();
+    float w = 0.0f;
+    int n = 0;
+    for (const char* p = s.c_str(); *p;) {
+        unsigned ch = 0;
+        const int len = ImTextCharFromUtf8(&ch, p, nullptr);
+        const char* e = p + std::max(1, len);
+        w += f->CalcTextSizeA(px, FLT_MAX, 0.0f, p, e).x;
+        ++n;
+        p = e;
+    }
+    return n ? w + spacing * static_cast<float>(n - 1) : 0.0f;
+}
+
+void DrawCaps(ImDrawList* dl, ImVec2 at, ImU32 col, const std::string& s, float px, float spacing) {
+    ImFont* f = g_bold ? g_bold : ImGui::GetFont();
+    for (const char* p = s.c_str(); *p;) {
+        unsigned ch = 0;
+        const int len = ImTextCharFromUtf8(&ch, p, nullptr);
+        const char* e = p + std::max(1, len);
+        dl->AddText(f, px, at, col, p, e);
+        at.x += f->CalcTextSizeA(px, FLT_MAX, 0.0f, p, e).x + spacing;
+        p = e;
+    }
+}
+
+// Button lettering: 12.5 px, 0.12 em apart, as on the website.
+constexpr float kPillPx = 12.5f, kPillPad = 15.0f;
+
+float PillW(const char* label) {
+    const float px = kPillPx * g_dpi;
+    return CapsW(Upper(Shown(label)), px, px * 0.12f) + 2.0f * kPillPad * g_dpi;
+}
+
+// A button as on the website: outlined capitals; filled with ink when on.
 bool Pill(const char* label, bool on, const char* tip, bool enabled = true) {
     const Theme& t = T();
+    const std::string shown = Upper(Shown(label));
+    const float px = kPillPx * g_dpi, sp = px * 0.12f;
+    const ImVec2 size(PillW(label), ImGui::GetFrameHeight());
     ImGui::BeginDisabled(!enabled);
-    ImGui::PushStyleColor(ImGuiCol_Button, on ? Col(t.accent) : Col(t.bg));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? Col(t.accent, 0.85f) : Col(t.block));
-    ImGui::PushStyleColor(ImGuiCol_Text, on ? Col(t.onAccent) : Col(t.text));
-    ImGui::PushStyleColor(ImGuiCol_Border, on ? Col(t.accent) : Col(t.muted));
-    const bool pressed = ImGui::Button(label);
-    ImGui::PopStyleColor(4);
+    const bool pressed = ImGui::InvisibleButton(label, size);
+    const bool hover = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+    const ImVec2 a = ImGui::GetItemRectMin(), z = ImGui::GetItemRectMax();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float r = 4.0f * g_dpi;
+    if (on) dl->AddRectFilled(a, z, U32(t.accent, held ? 0.72f : hover ? 0.86f : 1.0f), r);
+    else if (hover || held) dl->AddRectFilled(a, z, U32(held ? t.muted : t.hover), r);
+    dl->AddRect(a, z, U32(on ? t.accent : enabled ? t.line : t.muted), r, 0, 1.5f * g_dpi);
+    const float tw = CapsW(shown, px, sp);
+    DrawCaps(dl, ImVec2(std::floor(a.x + (size.x - tw) * 0.5f), std::floor(a.y + (size.y - px) * 0.5f) - 1.0f),
+             U32(on ? t.onAccent : enabled ? t.text : t.hint), shown, px, sp);
     ImGui::EndDisabled();
     if (tip) ImGui::SetItemTooltip("%s", tip);
     return pressed;
+}
+
+// A small label in capitals (DEVICE, PRESET, LINK 1...), as tall as a field so
+// it lines up with the field beside it.
+void CapsLabel(const char* text, unsigned colour, float px = 11.5f, float em = 0.14f) {
+    const std::string s = Upper(text);
+    const float p = px * g_dpi, sp = p * em;
+    const ImVec2 size(CapsW(s, p, sp), ImGui::GetFrameHeight());
+    ImGui::Dummy(size);
+    const ImVec2 a = ImGui::GetItemRectMin();
+    DrawCaps(ImGui::GetWindowDrawList(), ImVec2(a.x, std::floor(a.y + (size.y - p) * 0.5f) - 1.0f), U32(colour), s, p, sp);
+}
+
+// A thin upright line between groups of buttons.
+void Divider() {
+    ImGui::SameLine(0.0f, 14.0f * g_dpi);
+    const ImVec2 a = ImGui::GetCursorScreenPos();
+    const float h = ImGui::GetFrameHeight();
+    ImGui::Dummy(ImVec2(1.0f, h));
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(a.x, a.y + h * 0.2f), ImVec2(a.x, a.y + h * 0.8f), U32(T().muted), 1.0f);
 }
 
 // The next item (w wide) on this line if it still fits, else on the next. In
@@ -386,12 +546,32 @@ void SameLineIfRoom(float w, float spacing = -1.0f) {
     if (ImGui::GetContentRegionAvail().x < w) ImGui::NewLine();
 }
 
+// ...for a button.
 void SameLineIfFits(const char* label, float spacing = -1.0f) {
-    const ImGuiStyle& st = ImGui::GetStyle();
-    SameLineIfRoom(ImGui::CalcTextSize(label).x + st.FramePadding.x * 2.0f + st.ItemSpacing.x, spacing);
+    SameLineIfRoom(PillW(label) + ImGui::GetStyle().ItemSpacing.x, spacing);
 }
 
 float TextW(const char* s) { return ImGui::CalcTextSize(s).x; }
+
+// The hovercraft of the website's logo, drawn: the dome, the hull, its eyes and
+// smile, the wave under it. h: its height on screen.
+void DrawCraft(ImDrawList* dl, ImVec2 at, float h, ImU32 col) {
+    const float k = h / 100.0f;  // (the website's drawing is 132 x 100)
+    auto P = [&](float x, float y) { return ImVec2(at.x + (x - 10.0f) * k, at.y + (y - 4.0f) * k); };
+    const float th = std::max(1.2f, 6.5f * k);
+    dl->PathLineTo(P(48, 46));
+    dl->PathBezierQuadraticCurveTo(P(52, 22), P(76, 22));
+    dl->PathBezierQuadraticCurveTo(P(100, 22), P(104, 46));
+    dl->PathStroke(col, 0, th);
+    dl->AddRect(P(20, 46), P(132, 76), col, 15.0f * k, 0, th);
+    dl->AddCircleFilled(P(66, 35), 4.6f * k, col);
+    dl->AddCircleFilled(P(86, 35), 4.6f * k, col);
+    dl->PathLineTo(P(64, 58));
+    dl->PathBezierQuadraticCurveTo(P(76, 66), P(88, 58));
+    dl->PathStroke(col, 0, th);
+    for (float x = 16.0f; x <= 134.0f; x += 2.0f) dl->PathLineTo(P(x, 92.0f + 4.2f * std::cos(6.2831853f * (x - 30.0f) / 40.0f)));
+    dl->PathStroke(col, 0, th);
+}
 
 // ---------------------------------------------------------------------------
 // The graph: boxes, ports and cables.
@@ -405,10 +585,11 @@ struct Box : ar::gui::Node {
     std::string title;
     std::string state;  // a sound box: the router's word for it ("plays", "the app is not running", ...)
     ImVec2 pos;         // world units
+    ImVec2 home;        // where the grid (or a hand) put it, before LayOut
 };
 
 // Sizes in world units (times zoom times the screen's scale on screen).
-constexpr float kBoxW = 150.0f, kHeadH = 24.0f, kRowH = 17.0f, kPillW = 56.0f, kPillH = 14.0f;
+constexpr float kBoxW = 150.0f, kHeadH = 33.0f, kRowH = 17.0f, kPillW = 56.0f, kPillH = 14.0f;  // (kHeadH: the title and, under it, what the box is)
 
 using ar::gui::Chans;
 using ar::gui::RowOf;
@@ -457,6 +638,7 @@ std::wstring ExeDir() {
 }
 
 std::map<std::string, ImVec2> g_saved;  // box key -> position
+std::vector<ar::gui::Link> g_links;      // cable links (owner, 2026-12-20): also in undo steps and presets
 // What Windows calls the programs whose sound is a box ("chrome" -> "Google
 // Chrome"), as "sounds" said last: the hint names the app as the Volume mixer
 // lists it, also after the app has gone quiet or the window was closed.
@@ -466,7 +648,28 @@ std::map<std::string, std::string> g_soundTitles;
 unsigned long g_logSeenPid = 0;
 unsigned long long g_logSeenSeq = 0;
 ImVec2 g_pan(20.0f, 10.0f);
-float g_zoom = 1.0f;
+float g_zoom = ar::gui::kStartZoom;
+
+// The hand on the cables' area (owner, 2026-12-22): 1 open (over the empty
+// space, where a drag moves the view), 2 closed (while it moves), 0 as ImGui says.
+int g_hand = 0;
+HCURSOR g_handCursor[3] = {};
+
+// After each frame: our hand, or the cursor ImGui chose. ImGui's own cursor
+// change is held back while the hand shows, and given back after it.
+void ShowHand() {
+    ImGuiIO& io = ImGui::GetIO();
+    static int shown = 0;
+    if (g_hand && g_handCursor[g_hand]) {
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        if (shown != g_hand) SetCursor(g_handCursor[g_hand]);
+        shown = g_hand;
+    } else if (shown) {
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        shown = 0;
+    }
+}
 
 // The window's own settings (box places, view). The release lives in Program
 // Files, which a user cannot write: there they go to %LOCALAPPDATA%\Hovercraft Audio.
@@ -486,16 +689,20 @@ std::filesystem::path IniPath() {
 
 void SaveIni() {
     std::ofstream f{IniPath()};
-    f << "theme\t" << g_theme << "\n";
+    f << "look\t" << g_look << "\n";  // (0 as Windows is set, 1 dark, 2 light; the old "theme" line is no longer read)
     f << "view\t" << g_pan.x << "\t" << g_pan.y << "\t" << g_zoom << "\n";
+    f << "layout\t3\n";  // (boxes placed by hand from 1.1.0 on: LoadIni)
     for (const auto& [k, p] : g_saved) f << "box\t" << k << "\t" << p.x << "\t" << p.y << "\n";
     if (g_logSeenPid) f << "logseen\t" << g_logSeenPid << "\t" << g_logSeenSeq << "\n";
     for (const auto& [exe, title] : g_soundTitles) f << "soundtitle\t" << exe << "\t" << title << "\n";
+    std::istringstream links(ar::gui::LinksText(g_links));
+    for (std::string l; std::getline(links, l);) f << l.substr(2) << "\n";  // ("link\t...": the "# " left out)
 }
 
 void LoadIni() {
     std::ifstream f{IniPath()};
     std::string line;
+    int layout = 1;
     while (std::getline(f, line)) {
         std::vector<std::string> v;
         std::istringstream in(line);
@@ -506,14 +713,27 @@ void LoadIni() {
             g_pan = ImVec2(std::strtof(v[1].c_str(), nullptr), std::strtof(v[2].c_str(), nullptr));
             g_zoom = std::clamp(std::strtof(v[3].c_str(), nullptr), ar::gui::kZoomMin, ar::gui::kZoomMax);
         }
+        if (!v.empty() && v[0] == "link") {
+            const auto l = ar::gui::ParseLinks("# " + line);
+            g_links.insert(g_links.end(), l.begin(), l.end());
+        }
         if (v.size() == 4 && v[0] == "box")
             g_saved[v[1]] = ImVec2(std::strtof(v[2].c_str(), nullptr), std::strtof(v[3].c_str(), nullptr));
+        if (v.size() == 2 && v[0] == "layout") layout = std::atoi(v[1].c_str());
+        if (v.size() == 2 && v[0] == "look") g_look = std::clamp(std::atoi(v[1].c_str()), 0, 2);
         if (v.size() == 3 && v[0] == "logseen") {
             g_logSeenPid = std::strtoul(v[1].c_str(), nullptr, 10);
             g_logSeenSeq = std::strtoull(v[2].c_str(), nullptr, 10);
         }
         if (v.size() == 3 && v[0] == "soundtitle" && !v[1].empty() && !v[2].empty()) g_soundTitles[v[1]] = v[2];
     }
+    g_zoom = ar::gui::StartZoom(g_zoom);  // (opens readable: kStartZoom)
+    // Boxes placed by hand before 1.1.0 belonged to the old order (the device
+    // boxes now keep to the window's corners, the apps go between): forgotten
+    // once, so every box starts in the new order (laptop test of 1.1.0, 2026-12-22).
+    // (3: a click on a box's title had pinned it where it stood, off its corner,
+    // in the 1.1.0 test builds: such places are forgotten once too, 2026-12-22.)
+    if (layout < 3) g_saved.clear();
 }
 
 // Keeps the titles "sounds" gave (one line each in the ini: no tab or line
@@ -578,7 +798,7 @@ struct Ui {
     bool openAsk = false;
     ImFont* bold = nullptr;
     float dpi = 1.0f;
-    ImVec2 canvasSize;  // the cables' area as last drawn (Center fits the boxes into it)
+    ImVec2 canvasSize;  // the cables' area as last drawn (Fit to window fits the boxes into it)
     bool wasUp = false;
 
     std::set<PortRef> picked;           // chosen ports
@@ -592,12 +812,14 @@ struct Ui {
     std::vector<PortPair> multi;                     // cables chosen by a right-drag line
     std::vector<ImVec2> lasso;                       // that line, on screen
     bool multiDrag = false;   // a drag from one of several chosen ports: they all connect
+    bool emptyPress = false;  // a left press on the empty space: a click (no move) clears the choice
     int menuCable = -1;       // the cable the right-click menu is about
     PortRef menuPort;         // ...or the port
     bool menuOnPort = false;
     std::string menuBox;      // ...or a sound box (its key), pressed off its ports
     std::vector<ar::gui::SoundApp> soundApps;  // what "sounds" listed when App sound was pressed
     std::string dragBox;
+    ImVec2 dragBoxFrom;  // where that box stood when pressed
     PortRef dragPort;
     ImVec2 dragStart;
     bool moved = false;
@@ -605,6 +827,8 @@ struct Ui {
     std::vector<std::string> undo, redo;  // routes as text
     float level = 0.0f;
     bool levelEditing = false;  // the level slider held as last drawn (worked out each frame: BottomBar)
+    int linkEditing = -1;       // the link whose level slider was held last
+    std::vector<float> linkLevel;  // the links' sliders as shown
 
     // The Log tab: the router's lines, problems marked.
     struct LogEntry {
@@ -632,10 +856,132 @@ struct Ui {
     ULONGLONG lastLaunch = 0;  // when hovercraft_audio.exe was last started from here
     ULONGLONG stopUntil = 0;   // the On/Off switch was put to Off: until the router is gone (at most 10 s)
     bool askOff = false;       // ask before turning it off while apps play through it
+    int tab = 0;               // 0 Cables, 1 Settings, 2 Log (the tabs at the top)
+    float bottomH = 0.0f;      // the bottom rows' height as last drawn (0: not yet)
 };
 
 // Rebuilds the boxes from the router's state; positions from the saved ones,
 // else a column of their own (the apps: a grid, six to a row).
+// No box lands on another (GitHub issue #1, 2026-12-21: an app's box hid under
+// a moved "Device out"); Device in half way down the left side of what the window
+// shows, Device out the right side, the apps between them (owner, 2026-12-21/22):
+// gui_logic.h PlaceBoxes. Every frame, so the two stay at the sides while the
+// view moves or the window changes size.
+// The boxes as PlaceBoxes takes them (LayOut, and Fit to window).
+std::vector<ar::gui::LayoutBox> LayBoxes(const Ui& ui) {
+    using LB = ar::gui::LayoutBox;
+    std::vector<LB> lay;
+    for (const Box& b : ui.g.boxes) {
+        LB l;
+        // Every box moved by hand stays where it was put, the device boxes too
+        // (owner, 2026-12-22): only the ones never moved keep to the sides.
+        const auto saved = g_saved.find(b.key);
+        l.moved = saved != g_saved.end();
+        const ImVec2 at = l.moved ? saved->second : b.home;
+        l.a = {at.x, at.y, kBoxW, BoxHeight(b)};
+        l.kind = b.devIn ? LB::DevIn : b.devOut ? LB::DevOut : b.sound ? LB::Sound : LB::App;
+        lay.push_back(l);
+    }
+    return lay;
+}
+
+void LayOut(Ui& ui) {
+    std::vector<ar::gui::LayoutBox> lay = LayBoxes(ui);
+    ar::gui::Area view;
+    const float scale = g_zoom * ui.dpi;
+    if (ui.canvasSize.x > 0.0f && scale > 0.0f) view = {-g_pan.x, -g_pan.y, ui.canvasSize.x / scale, ui.canvasSize.y / scale};
+    ar::gui::PlaceBoxes(lay, 80.0f, 24.0f, view, 12.0f / std::max(scale, 0.01f));
+    for (size_t i = 0; i < ui.g.boxes.size(); ++i) ui.g.boxes[i].pos = ImVec2(lay[i].a.x, lay[i].a.y);
+}
+
+// A cable's or a link's level (owner, 2026-12-22, the new look): a slider to
+// drag, and beside it its own box for the number. The slider follows how far
+// the mouse moves, never jumps to it; a double-click on it is 0 dB. The box
+// takes a typed number on Enter (or when left); Escape keeps the old one.
+struct LevelResult {
+    bool apply = false;   // `v` is to be applied
+    bool active = false;  // held or being typed in (the router is not read meanwhile)
+};
+
+struct LevelDrag {
+    ImGuiID id = 0;
+    float from = 0.0f;
+    bool moved = false;
+} g_levelDrag;
+
+ImGuiID g_levelTyping = 0;  // the box being typed in, and what it holds
+char g_levelText[32] = "";
+
+LevelResult LevelControl(const char* id, float* v, float width, const char* tip) {
+    const Theme& t = T();
+    LevelResult res;
+    ImGui::PushID(id);
+    // The slider.
+    const ImGuiID sid = ImGui::GetID("slider");
+    const float h = ImGui::GetFrameHeight();
+    ImGui::InvisibleButton("slider", ImVec2(width, h));
+    const ImVec2 a = ImGui::GetItemRectMin(), z = ImGui::GetItemRectMax();
+    const float knobR = 7.5f * g_dpi;
+    const float x0 = a.x + knobR, x1 = z.x - knobR;  // where the knob's middle can go
+    LevelDrag& d = g_levelDrag;
+    if (ImGui::IsItemActivated()) {
+        d = {sid, *v, false};
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            *v = 0.0f;
+            res.apply = true;
+            d.id = 0;  // (the rest of this press does nothing)
+        }
+    }
+    if (ImGui::IsItemActive() && d.id == sid) {
+        const float dx = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f).x;
+        if (std::fabs(dx) >= 3.0f * g_dpi) d.moved = true;
+        if (d.moved) *v = ar::gui::LevelFromDrag(d.from, dx, x1 - x0);
+    }
+    if (ImGui::IsItemDeactivated() && d.id == sid) {
+        res.apply = d.moved && *v != d.from;
+        d.id = 0;
+    }
+    res.active = ImGui::IsItemActive();
+    if (tip) ImGui::SetItemTooltip("%s", tip);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cy = std::floor((a.y + z.y) * 0.5f);
+    const float kx = x0 + (x1 - x0) * ar::gui::LevelShare(*v);
+    const float zx = x0 + (x1 - x0) * ar::gui::LevelShare(0.0f);
+    const float th = 2.0f * g_dpi;
+    dl->AddRectFilled(ImVec2(x0, cy - th * 0.5f), ImVec2(x1, cy + th * 0.5f), U32(t.muted));
+    dl->AddRectFilled(ImVec2(x0, cy - th * 0.5f), ImVec2(kx, cy + th * 0.5f), U32(t.text));
+    dl->AddLine(ImVec2(zx, cy - 5.0f * g_dpi), ImVec2(zx, cy + 5.0f * g_dpi), U32(t.hint), 1.0f);  // 0 dB
+    const bool hot = ImGui::IsItemHovered() || res.active;
+    dl->AddCircleFilled(ImVec2(kx, cy), knobR + (hot ? 5.0f : 4.0f) * g_dpi, U32(t.text, hot ? 0.16f : 0.10f));
+    dl->AddCircleFilled(ImVec2(kx, cy), knobR, U32(t.text));
+    // The number.
+    ImGui::SameLine(0.0f, 8.0f * g_dpi);
+    const ImGuiID bid = ImGui::GetID("##number");
+    char shown[32];
+    std::snprintf(shown, sizeof shown, "%.1f dB", *v);
+    char* buf = g_levelTyping == bid ? g_levelText : shown;
+    ImGui::SetNextItemWidth(84.0f * g_dpi);
+    const bool enter = ImGui::InputText("##number", buf, sizeof g_levelText,
+                                        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    if (ImGui::IsItemActivated()) {
+        g_levelTyping = bid;
+        std::snprintf(g_levelText, sizeof g_levelText, "%s", shown);
+    }
+    if (tip) ImGui::SetItemTooltip("%s", tip);
+    if ((enter || ImGui::IsItemDeactivated()) && g_levelTyping == bid) {
+        float typed = 0.0f;
+        if ((enter || ImGui::IsItemDeactivatedAfterEdit()) && ar::gui::ParseLevel(g_levelText, typed) &&
+            std::fabs(typed - *v) >= 0.05f) {
+            *v = typed;
+            res.apply = true;
+        }
+        if (!ImGui::IsItemActive()) g_levelTyping = 0;
+    }
+    res.active = res.active || ImGui::IsItemActive();
+    ImGui::PopID();
+    return res;
+}
+
 void BuildGraph(Ui& ui) {
     std::vector<Box> boxes;
     auto place = [&](Box& b, int column) {
@@ -661,7 +1007,8 @@ void BuildGraph(Ui& ui) {
         const AppInfo& a = ui.s.apps[i];
         Box b;
         b.key = keys[i].key;  // a second copy of one program: a box of its own (review, 2026-12-12)
-        b.title = keys[i].copy > 1 ? a.name + " (" + std::to_string(keys[i].copy) + ")" : a.name;
+        const std::string shown = ar::gui::ShownAppName(a.name);
+        b.title = keys[i].copy > 1 ? shown + " (" + std::to_string(keys[i].copy) + ")" : shown;
         b.app = a.name;
         b.slot = a.slot;
         b.inCh = FromMask(a.inMask);
@@ -670,7 +1017,11 @@ void BuildGraph(Ui& ui) {
         heights.push_back(BoxHeight(b));
     }
     // Never moved by hand: in rows of 6, not all in one row (1.0.0 bug round, 2026-12-13).
+    // The first column stays Device in's, also while it has no box (the microphone
+    // off): the apps start in the second, so Device out is never at the left (laptop
+    // test of 1.1.0, 2026-12-22: alone it stood at the left corner).
     constexpr int kGridColumns = 6;
+    col = std::max(col, 1);
     const std::vector<ar::gui::GridSpot> grid = ar::gui::AppGrid(heights, col, kGridColumns, 230.0f, 10.0f, 24.0f);
     for (size_t i = 0; i < apps.size(); ++i) {
         Box& b = apps[i];
@@ -684,9 +1035,7 @@ void BuildGraph(Ui& ui) {
     // would have moved every app box and the device's outputs not yet put
     // anywhere by hand each time one was added. (No device inputs: under the
     // apps of the first column, every row of them.)
-    float soundY = boxes.empty() ? 10.0f : 10.0f + BoxHeight(boxes.front()) + 24.0f;
-    if (ui.s.devIn <= 0)
-        for (size_t i = 0; i < apps.size(); i += kGridColumns) soundY = std::max(soundY, grid[i].y + heights[i] + 24.0f);
+    float soundY = ui.s.devIn > 0 && !boxes.empty() ? 10.0f + BoxHeight(boxes.front()) + 24.0f : 10.0f;
     for (const ar::gui::SoundBoxInfo& si : ui.s.sounds) {
         Box b;
         b.key = ar::gui::SoundKey(si.name);
@@ -711,7 +1060,9 @@ void BuildGraph(Ui& ui) {
         place(b, col++);
         boxes.push_back(b);
     }
+    for (Box& b : boxes) b.home = b.pos;
     ui.g.boxes = boxes;
+    LayOut(ui);
     ui.g.cables = ar::gui::Resolve(ui.s.routes, ui.g.boxes);
     ar::gui::PrunePicks(ui.g.boxes, ui.picked, ui.pickedBoxes);
     // Keep chosen cables chosen while they exist.
@@ -722,6 +1073,7 @@ void BuildGraph(Ui& ui) {
                                       return true;
                                   }),
                    ui.multi.end());
+    if (ui.multi.empty() && ar::gui::ChosenCablesSaid(ui.message)) ui.message = "";
     // Keep the chosen cable chosen if it still exists.
     ui.cable = -1;
     if (ui.haveCable) {
@@ -870,8 +1222,8 @@ void Refresh(Ui& ui) {
 // the half it goes to pulses.
 void PowerSwitch(Ui& ui, float height) {
     const Theme& t = T();
-    const float w = 46.0f * ui.dpi;
-    const float gap = 4.0f * ui.dpi;
+    const float w = 62.0f * ui.dpi;
+    const float gap = 10.0f * ui.dpi;
     const float topH = std::floor((height - gap) * 0.5f), botH = height - gap - topH;
     const bool on = ui.s.up && !ui.stopUntil;
     const bool starting = !ui.s.up && ui.startUntil != 0;
@@ -907,27 +1259,25 @@ void PowerSwitch(Ui& ui, float height) {
     ImGui::EndGroup();
     ImGui::PopStyleVar();
 
-    // Drawn where it is pressed: two rounded halves, the one that holds lit.
+    // Drawn where it is pressed: two blocks, the one that holds filled with ink,
+    // the other outlined (as the website's buttons).
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float r = 7.0f * ui.dpi;
+    const float r = 4.0f * ui.dpi;
     const float pulse = 0.45f + 0.35f * std::sin(static_cast<float>(ImGui::GetTime()) * 6.0f);
-    auto half = [&](ImVec2 p, float h, bool lit, bool pulsing, bool hover, unsigned litCol, const char* label,
-                    ImDrawFlags corners) {
+    auto half = [&](ImVec2 p, float h, bool lit, bool pulsing, bool hover, const char* label) {
         const ImVec2 q(p.x + w, p.y + h);
-        unsigned fill = t.well;
-        float alpha = 1.0f;
-        if (lit) fill = litCol;
-        else if (pulsing) fill = litCol, alpha = pulse;
-        else if (hover) fill = t.block;
-        dl->AddRectFilled(p, q, U32(fill, alpha), r, corners);
-        dl->AddRect(p, q, U32(lit || pulsing ? litCol : t.muted), r, corners, 1.0f);
-        ImGui::PushFont(ui.bold, 15.0f);
-        const ImVec2 ts = ImGui::CalcTextSize(label);
-        dl->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), U32(lit ? t.onAccent : t.label), label);
-        ImGui::PopFont();
+        if (lit) dl->AddRectFilled(p, q, U32(t.lit), r);
+        else if (pulsing) dl->AddRectFilled(p, q, U32(t.lit, pulse), r);
+        else if (hover) dl->AddRectFilled(p, q, U32(t.hover), r);
+        dl->AddRect(p, q, U32(lit || pulsing ? t.lit : t.muted), r, 0, 1.5f * ui.dpi);
+        const std::string s = label;
+        const float px = 14.0f * ui.dpi, sp = px * 0.16f;
+        const float tw = CapsW(s, px, sp);
+        DrawCaps(dl, ImVec2(std::floor(p.x + (w - tw) * 0.5f), std::floor(p.y + (h - px) * 0.5f) - 1.0f),
+                 U32(lit ? t.onAccent : t.label), s, px, sp);
     };
-    half(a0, topH, on, starting, hoverOn && !ui.s.up, t.lit, "ON", ImDrawFlags_RoundCornersTop);
-    half(b0, botH, !ui.s.up && !starting, stopping, hoverOff && ui.s.up, t.accent, "OFF", ImDrawFlags_RoundCornersBottom);
+    half(a0, topH, on, starting, hoverOn && !ui.s.up, "ON");
+    half(b0, botH, !ui.s.up && !starting, stopping, hoverOff && ui.s.up, "OFF");
 
     // Asked first while apps play through it (a mis-click in a set would cut
     // the cables between them).
@@ -974,19 +1324,21 @@ void LogPanel(Ui& ui) {
         ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     ImGui::SameLine(0, 18.0f * ui.dpi);
-    if (problems) ImGui::TextColored(Col(kRed), "%d problem%s", problems, problems == 1 ? "" : "s");
+    if (problems) ImGui::TextColored(Col(Red()), "%d problem%s", problems, problems == 1 ? "" : "s");
     else ImGui::TextColored(Col(t.lit), "no problems");
     ImGui::SameLine();
-    ImGui::TextColored(warnings ? Col(kAmber) : Col(t.hint), " %d warning%s", warnings, warnings == 1 ? "" : "s");
+    ImGui::TextColored(warnings ? Col(Amber()) : Col(t.hint), " %d warning%s", warnings, warnings == 1 ? "" : "s");
     if (!ui.s.up) {
         ImGui::SameLine();
-        ImGui::TextColored(Col(kRed), "  Hovercraft Audio is off: the newest lines are in the log file.");
+        ImGui::TextColored(Col(Red()), "  Hovercraft Audio is off: the newest lines are in the log file.");
     }
+    ImGui::PushStyleColor(ImGuiCol_Border, Col(t.muted));
     ImGui::BeginChild("loglines", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::PopStyleColor();
     for (const auto& e : ui.log) {
         if (ui.problemsOnly && e.level == 0) continue;
-        if (e.level >= 2) ImGui::PushStyleColor(ImGuiCol_Text, Col(kRed));
-        else if (e.level == 1) ImGui::PushStyleColor(ImGuiCol_Text, Col(kAmber));
+        if (e.level >= 2) ImGui::PushStyleColor(ImGuiCol_Text, Col(Red()));
+        else if (e.level == 1) ImGui::PushStyleColor(ImGuiCol_Text, Col(Amber()));
         else ImGui::PushStyleColor(ImGuiCol_Text, Col(t.text));
         ImGui::TextWrapped("%s %s", e.level >= 2 ? "\xE2\x97\x8F" : e.level == 1 ? "\xE2\x96\xB2" : " ", e.text.c_str());
         ImGui::PopStyleColor();
@@ -1002,12 +1354,13 @@ const char* const kOffNoEdit = "Hovercraft Audio is off: turn it on to change ca
 
 // Changes the routes, with an undo step. What the router refuses is said,
 // also in the chosen cable's row (a refused level was hidden there).
-bool Apply(Ui& ui, const std::vector<ar::Route>& routes, const std::string& ok) {
+// `links`: the cable links after this change (left as they are when not given).
+bool Apply(Ui& ui, const std::vector<ar::Route>& routes, const std::string& ok, const std::vector<ar::gui::Link>* links = nullptr) {
     if (!ui.s.up) {
         ui.message = ui.problem = kOffNoEdit;
         return false;
     }
-    const std::string before = RoutesText(ui.s.routes);
+    const std::string before = RoutesText(ui.s.routes) + ar::gui::LinksText(g_links);
     const std::string reply = Call("routes set\n" + RoutesText(routes));
     if (reply.empty() || reply.rfind("error", 0) == 0) {
         ui.message = ui.problem = reply.empty() ? std::string("The router did not answer.") : "The router refused: " + Refusal(reply);
@@ -1016,6 +1369,10 @@ bool Apply(Ui& ui, const std::vector<ar::Route>& routes, const std::string& ok) 
     ui.undo.push_back(before);
     if (ui.undo.size() > 100) ui.undo.erase(ui.undo.begin());
     ui.redo.clear();
+    if (links) {
+        g_links = *links;
+        SaveIni();
+    }
     ui.message = ok;
     ui.problem.clear();
     Refresh(ui);
@@ -1051,8 +1408,70 @@ void DisconnectCables(Ui& ui, const std::vector<Cable>& chosen) {
     const ar::gui::Cut cut = ar::gui::WithoutCables(ui.g.boxes, ui.s.routes, ar::gui::SameCables(ui.g.cables, chosen));
     // Apps that open later lose a channel taken out of a '*' route: said (1.0.0 bug round, 2026-12-13).
     const std::string msg = ar::gui::DisconnectMessage(seen.size(), cut);
+    std::vector<std::string> keys;
+    for (const Cable& c : chosen) keys.push_back(ar::gui::CableKey(ui.g.boxes, c));
+    const std::vector<ar::gui::Link> links = ar::gui::WithoutMembers(g_links, keys);
     ui.haveCable = false;
-    Apply(ui, cut.routes, msg);
+    Apply(ui, cut.routes, msg, &links);
+}
+
+// The chosen cables (a right-drag line), as cables.
+std::vector<Cable> MultiCables(const Ui& ui) {
+    std::vector<Cable> out;
+    for (const auto& m : ui.multi)
+        for (const Cable& c : ui.g.cables)
+            if (c.from == m.first && c.to == m.second) {
+                out.push_back(c);
+                break;
+            }
+    return out;
+}
+
+// A cable's level as it plays (its route's).
+float CableGain(const Ui& ui, const Cable& c) {
+    return c.route >= 0 && c.route < static_cast<int>(ui.s.routes.size()) ? ui.s.routes[c.route].gainDb : 0.0f;
+}
+
+// Links the chosen cables (owner, 2026-12-20): each keeps its level as its own
+// level, on a route of its own, and the new link starts at 0 dB. A cable
+// already in a link leaves that one.
+void LinkCables(Ui& ui, const std::vector<Cable>& chosen) {
+    if (chosen.size() < 2) return;
+    std::vector<std::string> keys;
+    std::vector<float> gains;
+    for (const Cable& c : chosen) {
+        keys.push_back(ar::gui::CableKey(ui.g.boxes, c));
+        gains.push_back(CableGain(ui, c));
+    }
+    std::vector<ar::gui::Link> links = ar::gui::WithoutMembers(g_links, keys);
+    ar::gui::Link l;
+    l.members = keys;
+    links.push_back(l);
+    std::string msg = "Linked " + std::to_string(chosen.size()) + " cables: Link " + std::to_string(links.size()) +
+                      " is at the bottom, beside Save preset. Each cable keeps its own level too.";
+    // Cables from a route with a '*' become routes of their own: as Disconnect
+    // says, apps that open later no longer get those channels from it.
+    const std::string cut = ar::gui::DisconnectMessage(chosen.size(), ar::gui::WithoutCables(ui.g.boxes, ui.s.routes, chosen));
+    msg += cut.substr(cut.find('.') + 1);
+    Apply(ui, ar::gui::WithOwnLevels(ui.g.boxes, ui.s.routes, chosen, gains), msg, &links);
+}
+
+// A link's level moved: every cable of it plays at its own level plus the link's.
+void SetLinkLevel(Ui& ui, size_t i, float db) {
+    if (i >= g_links.size()) return;
+    std::vector<ar::gui::Link> links = g_links;
+    const float old = links[i].gainDb;
+    links[i].gainDb = ar::gui::LevelToSend(db);
+    // (By the routes, not the drawn cables: a closed app's cables move too.)
+    Apply(ui, ar::gui::WithLinkLevel(ui.s.routes, links[i], old, links[i].gainDb), "Link " + std::to_string(i + 1) + " level set.", &links);
+}
+
+// Unlink: the sound stays as it is, each cable keeps the link's level in its own.
+void Unlink(Ui& ui, size_t i) {
+    if (i >= g_links.size()) return;
+    std::vector<ar::gui::Link> links = g_links;
+    links.erase(links.begin() + static_cast<long>(i));
+    Apply(ui, ui.s.routes, "Unlinked: each cable keeps the level it plays at, as its own.", &links);
 }
 
 // What Connect would do with the chosen ports or boxes; `refused` says why
@@ -1157,13 +1576,15 @@ void Step(Ui& ui, std::vector<std::string>& from, std::vector<std::string>& to, 
         ui.message = kOffNoEdit;
         return;
     }
-    const std::string now = RoutesText(ui.s.routes);
+    const std::string now = RoutesText(ui.s.routes) + ar::gui::LinksText(g_links);
     const std::string reply = Call("routes set\n" + from.back());
     if (reply.rfind("ok", 0) != 0) {
         ui.message = reply.empty() ? std::string("The router did not answer.") : "The router refused: " + Refusal(reply);
         return;
     }
     to.push_back(now);
+    g_links = ar::gui::ParseLinks(from.back());  // (the step's links come back with its cables)
+    SaveIni();
     from.pop_back();
     ui.message = done;
     ClearPicks(ui);
@@ -1342,11 +1763,14 @@ void Canvas(Ui& ui) {
     const Theme& t = T();
     ImGuiIO& io = ImGui::GetIO();
     const ImVec2 size = ImGui::GetContentRegionAvail();
+    ImGui::PushStyleColor(ImGuiCol_Border, Col(t.muted));  // (a thin frame, as the website's lines)
     ImGui::BeginChild("canvas", size, ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    // Center fits the boxes into this, measured here: measured before the
+    ImGui::PopStyleColor();
+    // Fit to window fits the boxes into this, measured here: measured before the
     // toolbar, tabs and On/Off switch were placed, it was too tall and too
     // wide (review, 2026-12-12).
     ui.canvasSize = ImGui::GetContentRegionAvail();
+    if (ui.drag != Drag::Box) LayOut(ui);  // (a box under the hand moves with it alone)
     // Off: the boxes and cables are only what comes back when it is on; drawn
     // faint (every colour here goes through U32, which takes this alpha).
     const bool off = !ui.s.up;
@@ -1462,9 +1886,16 @@ void Canvas(Ui& ui) {
             } else {
                 ui.picked = {hoverPort};
             }
+        } else if (onTitle && !ctrl && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && g_saved.count(hoverBox)) {
+            // A double-click on the title: back to its own place (owner, 2026-12-22:
+            // a box dragged far away had no way back).
+            g_saved.erase(hoverBox);
+            SaveIni();
+            ui.message = "The box is back in its own place.";
         } else if (!hoverBox.empty()) {
             ui.drag = Drag::Box;
             ui.dragBox = hoverBox;
+            if (const Box* pb = ui.g.Find(hoverBox)) ui.dragBoxFrom = pb->pos;
             ui.cable = -1;
             ui.haveCable = false;
             ui.picked.clear();
@@ -1482,9 +1913,15 @@ void Canvas(Ui& ui) {
             ui.level = ui.s.routes[ui.g.cables[hoverCable].route].gainDb;
             ui.drag = Drag::None;
         } else {
-            // Empty space: draw a box; the ports in it are chosen (Ctrl adds them).
-            if (!ctrl) ClearPicks(ui);
-            if (!off) ui.drag = Drag::Band;
+            // Empty space: the hand, or with Ctrl a box (gui_logic.h OnEmptyPress).
+            const ar::gui::EmptyPress what = ar::gui::OnEmptyPress(ctrl, io.KeyShift, off);
+            if (what == ar::gui::EmptyPress::Hand) {
+                ui.drag = Drag::Pan;
+                ui.emptyPress = true;  // a click alone clears the choice (when let go, not moved)
+            } else {
+                if (what == ar::gui::EmptyPress::Box) ClearPicks(ui);
+                ui.drag = Drag::Band;
+            }
         }
         // A choice made now (the same thing pressed again too): what was said
         // before it gives its row back to its hint (1.0.0 bug round, 2026-12-13).
@@ -1500,11 +1937,13 @@ void Canvas(Ui& ui) {
         g_pan.x += io.MouseDelta.x / v.scale;
         g_pan.y += io.MouseDelta.y / v.scale;
     }
-    if (ui.drag == Drag::Box && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    // Only a real drag places a box by hand: a click on its title (to choose it)
+    // had kept it where it stood, off its corner for good (laptop test, 2026-12-22).
+    if (ui.drag == Drag::Box && ImGui::IsMouseDown(ImGuiMouseButton_Left) && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
         for (Box& b : ui.g.boxes)
             if (b.key == ui.dragBox) {
-                b.pos.x += io.MouseDelta.x / v.scale;
-                b.pos.y += io.MouseDelta.y / v.scale;
+                const ImVec2 d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f);
+                b.pos = ImVec2(ui.dragBoxFrom.x + d.x / v.scale, ui.dragBoxFrom.y + d.y / v.scale);
                 g_saved[b.key] = b.pos;
             }
     }
@@ -1582,13 +2021,19 @@ void Canvas(Ui& ui) {
                                    " ports chosen. Drag one of them onto a port on the other side to connect them all in order, "
                                    "or press Connect cables / Disconnect cables (Delete).";
         }
+        if (ui.drag == Drag::Pan && ui.emptyPress && !ui.moved) ClearPicks(ui);
+        ui.emptyPress = false;
         ui.multiDrag = false;
         if (ui.drag == Drag::Box || ui.drag == Drag::Pan) SaveIni();
         ui.drag = Drag::None;
     }
+    // The hand: open over the empty space, closed while the view moves.
+    g_hand = ar::gui::HandCursor(ui.drag == Drag::Pan,
+                                 hovered && ui.drag == Drag::None && !onPort && hoverBox.empty() && hoverCable < 0, io.KeyCtrl);
 
-    // --- Cables, under the boxes. The chosen one is drawn last, in blue.
-    const float lineW = std::max(1.5f, 2.2f * v.scale);
+    // --- Cables, under the boxes, in ink: faint when quiet, stronger with sound;
+    // the chosen one drawn last, thick.
+    const float lineW = std::max(1.2f, 1.7f * v.scale);
     std::set<PortRef> pickedSet = ui.picked;
     for (size_t i = 0; i < ui.g.cables.size(); ++i) {
         if (static_cast<int>(i) == ui.cable) continue;
@@ -1600,19 +2045,19 @@ void Canvas(Ui& ui) {
         const bool hot = static_cast<int>(i) == hoverCable || pickedSet.count(c.from) || pickedSet.count(c.to);
         const bool sound = PortPeak(ui, *sb, true, c.from.ch) > 0.01f;
         DrawCurve(dl, v, PortAnchor(*sb, true, c.from.ch), PortAnchor(*db, false, c.to.ch),
-                  U32(t.accent, hot ? 1.0f : (sound ? 0.85f : 0.55f)), hot ? lineW * 1.6f : lineW);
+                  U32(t.lit, hot ? 0.95f : (sound ? 0.7f : 0.42f)), hot ? lineW * 1.6f : lineW);
     }
     for (const Cable& c : ui.g.cables) {
         if (!InMulti(ui, c)) continue;
         const Box* sb = ui.g.Find(c.from.box);
         const Box* db = ui.g.Find(c.to.box);
-        if (sb && db) DrawCurve(dl, v, PortAnchor(*sb, true, c.from.ch), PortAnchor(*db, false, c.to.ch), U32(t.lit), lineW * 2.0f);
+        if (sb && db) DrawCurve(dl, v, PortAnchor(*sb, true, c.from.ch), PortAnchor(*db, false, c.to.ch), U32(t.lit), lineW * 2.2f);
     }
     if (ui.cable >= 0) {
         const Cable& c = ui.g.cables[ui.cable];
         const Box* sb = ui.g.Find(c.from.box);
         const Box* db = ui.g.Find(c.to.box);
-        if (sb && db) DrawCurve(dl, v, PortAnchor(*sb, true, c.from.ch), PortAnchor(*db, false, c.to.ch), U32(t.lit), lineW * 2.0f);
+        if (sb && db) DrawCurve(dl, v, PortAnchor(*sb, true, c.from.ch), PortAnchor(*db, false, c.to.ch), U32(t.lit), lineW * 2.2f);
     }
 
     // --- Boxes
@@ -1624,13 +2069,23 @@ void Canvas(Ui& ui) {
         // side, the whole of it in its tooltip and menu.
         const std::string waits = b.sound ? ar::gui::SoundStateShort(b.state) : std::string();
         if (!waits.empty()) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.55f);
-        dl->AddRectFilled(a, z, U32(t.block), 7.0f * v.scale);
-        dl->AddRect(a, z, U32(picked ? t.accent : t.muted), 7.0f * v.scale, 0, picked ? 2.0f : 1.0f);
+        dl->AddRectFilled(a, z, U32(t.block), 5.0f * v.scale);
+        dl->AddRect(a, z, U32(picked ? t.line : t.muted), 5.0f * v.scale, 0, picked ? 2.0f : 1.0f);
         std::string title = b.title;
         if (picked && ui.pickedBoxes.size() == 2) title = (ui.pickedBoxes[0] == b.key ? "1: " : "2: ") + title;
         dl->PushClipRect(a, ImVec2(z.x - 4.0f * v.scale, z.y), true);
         dl->AddText(ui.bold ? ui.bold : font, 13.5f * v.scale, ImVec2(a.x + 8.0f * v.scale, a.y + 4.0f * v.scale), U32(t.big),
                     title.c_str());
+        // Under the title, in small capitals, what it is (as the picture of 2026-12-22).
+        {
+            char kind[64];
+            if (b.devIn) std::snprintf(kind, sizeof kind, "%zu channel%s in", b.outCh.size(), b.outCh.size() == 1 ? "" : "s");
+            else if (b.devOut) std::snprintf(kind, sizeof kind, "%zu channel%s out", b.inCh.size(), b.inCh.size() == 1 ? "" : "s");
+            else if (b.sound) std::snprintf(kind, sizeof kind, "Sound from Windows");
+            else std::snprintf(kind, sizeof kind, "%zu in \xC2\xB7 %zu out", b.inCh.size(), b.outCh.size());
+            const float kpx = 7.5f * v.scale;
+            DrawCaps(dl, ImVec2(a.x + 8.0f * v.scale, a.y + 20.0f * v.scale), U32(t.hint), Upper(kind), kpx, kpx * 0.14f);
+        }
         dl->PopClipRect();
         if (b.inCh.empty() && b.outCh.empty())
             dl->AddText(font, fontPx, ImVec2(a.x + 8.0f * v.scale, a.y + (kHeadH + 1.0f) * v.scale), U32(t.hint),
@@ -1650,13 +2105,13 @@ void Canvas(Ui& ui) {
                 const bool on = pickedSet.count(ref) > 0;
                 const bool hot = onPort && hoverPort == ref;
                 const bool sound = PortPeak(ui, b, send, c) > 0.01f;
-                dl->AddRectFilled(sa, sz, on ? U32(t.accent) : U32(hot ? t.muted : t.well), 4.0f * v.scale);
-                dl->AddRect(sa, sz, U32(sound ? t.lit : t.muted), 4.0f * v.scale);
+                if (on || hot) dl->AddRectFilled(sa, sz, on ? U32(t.accent) : U32(t.hover), 3.0f * v.scale);
+                dl->AddRect(sa, sz, U32(on ? t.accent : sound ? t.lit : t.muted), 3.0f * v.scale);
                 const std::string name = PortName(b, send, c);
                 const ImVec2 ts = font->CalcTextSizeA(fontPx, FLT_MAX, 0.0f, name.c_str());
                 const float tx = send ? sz.x - ts.x - 5.0f * v.scale : sa.x + 5.0f * v.scale;
                 dl->AddText(font, fontPx, ImVec2(tx, sa.y + (sz.y - sa.y - ts.y) * 0.5f),
-                            on ? U32(t.onAccent) : U32(sound ? t.lit : t.text), name.c_str());
+                            on ? U32(t.onAccent) : U32(sound ? t.lit : t.label), name.c_str());
             }
         }
         if (!waits.empty()) ImGui::PopStyleVar();
@@ -1670,8 +2125,8 @@ void Canvas(Ui& ui) {
     if (ui.drag == Drag::Band && ui.moved) {
         const ImVec2 a(std::min(ui.dragStart.x, mouse.x), std::min(ui.dragStart.y, mouse.y));
         const ImVec2 z(std::max(ui.dragStart.x, mouse.x), std::max(ui.dragStart.y, mouse.y));
-        dl->AddRectFilled(a, z, U32(t.accent, 0.08f), 3.0f);
-        dl->AddRect(a, z, U32(t.accent, 0.9f), 3.0f, 0, 1.5f);
+        dl->AddRectFilled(a, z, U32(t.lit, 0.06f), 3.0f);
+        dl->AddRect(a, z, U32(t.lit, 0.8f), 3.0f, 0, 1.0f);
     }
 
     // --- A cable being dragged (from every chosen port of that side, if several)
@@ -1720,14 +2175,21 @@ void Canvas(Ui& ui) {
                               "Drag to move the box; right-click for the Volume mixer, or to remove it.",
                               name.c_str(), ar::gui::SoundStateLong(sb->state).c_str(), ar::gui::SoundAlsoPlays(name).c_str(),
                               ar::gui::SoundOnlyHere(name).c_str());
+        } else if (const Box* tb = onTitle ? ui.g.Find(hoverBox) : nullptr; tb && (tb->devIn || tb->devOut)) {
+            ImGui::SetTooltip("%s keeps to the middle of the window's %s side until you drag it: then it stays where you put it.\n"
+                              "Double-click its title to put it back.\n"
+                              "Press it, then Ctrl+press another box and Connect: the first one's outputs go into\n"
+                              "the second one's inputs, channel by channel.",
+                              tb->title.c_str(), tb->devIn ? "left" : "right");
         } else if (onTitle) {
-            ImGui::SetTooltip("Drag to move the box. Press it, then Ctrl+press another box and Connect:\n"
-                              "the first one's outputs go into the second one's inputs, channel by channel.");
+            ImGui::SetTooltip("Drag to move the box; double-click its title to put it back in its own place.\n"
+                              "Press it, then Ctrl+press another box and Connect: the first one's outputs go into\n"
+                              "the second one's inputs, channel by channel.");
         } else if (hoverCable >= 0 && hoverCable < static_cast<int>(ui.g.cables.size()) &&
                    ui.g.cables[hoverCable].route < static_cast<int>(ui.s.routes.size())) {
             // (Checked: a change earlier in this frame read the router again.)
             const Cable& c = ui.g.cables[hoverCable];
-            ImGui::SetTooltip("%s\nPress to choose it: it turns blue, and its level is at the bottom.",
+            ImGui::SetTooltip("%s\nPress to choose it: it is drawn thick, and its level is at the bottom.",
                               ui.s.routes[c.route].text().c_str());
         }
     }
@@ -1755,6 +2217,10 @@ void Canvas(Ui& ui) {
             ImGui::Separator();
             const std::string label = "Disconnect all " + std::to_string(ui.multi.size());
             if (ImGui::MenuItem(label.c_str(), "Delete")) DisconnectCables(ui, PlannedDisconnections(ui));
+            const std::string link = "Link these " + std::to_string(ui.multi.size()) + " cables";
+            if (ImGui::MenuItem(link.c_str(), nullptr, false, ui.multi.size() >= 2)) LinkCables(ui, MultiCables(ui));
+            ImGui::SetItemTooltip("One more level for all of them, at the bottom beside Save preset: it moves them together.\n"
+                                  "Each cable keeps its own level as well.");
         } else if (!ui.menuOnPort && ui.cable >= 0 && ui.cable < static_cast<int>(ui.g.cables.size())) {
             const Cable c = ui.g.cables[ui.cable];
             const Box* sb = ui.g.Find(c.from.box);
@@ -1764,6 +2230,12 @@ void Canvas(Ui& ui) {
                                db ? PortName(*db, false, c.to.ch).c_str() : "");
             ImGui::Separator();
             if (ImGui::MenuItem("Disconnect", "Delete")) DisconnectCables(ui, {c});
+            const int li = ar::gui::LinkOf(g_links, ar::gui::CableKey(ui.g.boxes, c));
+            if (li >= 0) {
+                const std::string un = "Unlink Link " + std::to_string(li + 1);
+                if (ImGui::MenuItem(un.c_str())) Unlink(ui, static_cast<size_t>(li));
+                ImGui::SetItemTooltip("End the link: each of its cables keeps the level it plays at.");
+            }
         } else if (ui.menuOnPort && ui.picked.count(ui.menuPort) && ui.picked.size() > 1) {
             const std::vector<Cable> theirs = PlannedDisconnections(ui);
             ImGui::TextColored(Col(t.lit), "%zu chosen ports", ui.picked.size());
@@ -1773,6 +2245,10 @@ void Canvas(Ui& ui) {
             const auto conn = PlannedConnections(ui);
             const std::string clabel = "Connect them (" + std::to_string(conn.size()) + ")";
             if (ImGui::MenuItem(clabel.c_str(), nullptr, false, !conn.empty())) ConnectPairs(ui, conn);
+            const std::string llabel = "Link their cables (" + std::to_string(theirs.size()) + ")";
+            if (ImGui::MenuItem(llabel.c_str(), nullptr, false, theirs.size() >= 2)) LinkCables(ui, theirs);
+            ImGui::SetItemTooltip("One more level for all of them, at the bottom beside Save preset: it moves them together.\n"
+                                  "Each cable keeps its own level as well.");
         } else if (ui.menuOnPort) {
             std::vector<Cable> mine;
             for (const Cable& c : ui.g.cables)
@@ -1796,20 +2272,20 @@ void Canvas(Ui& ui) {
 }
 
 // Fits every box in the canvas.
-void Center(Ui& ui, ImVec2 canvas) {
+void FitToWindow(Ui& ui, ImVec2 canvas) {
     if (ui.g.boxes.empty() || canvas.x <= 0.0f || canvas.y <= 0.0f) return;
-    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-    for (const Box& b : ui.g.boxes) {
-        x0 = std::min(x0, b.pos.x);
-        y0 = std::min(y0, b.pos.y);
-        x1 = std::max(x1, b.pos.x + kBoxW);
-        y1 = std::max(y1, b.pos.y + BoxHeight(b));
-    }
-    const float w = x1 - x0 + 40.0f, h = y1 - y0 + 40.0f;
-    g_zoom = ar::gui::FitZoom(canvas.x, canvas.y, w, h, ui.dpi);  // (below 0.3 when that is what fits: 1.0.0 bug round, 2026-12-13)
-    const float s = g_zoom * ui.dpi;
-    g_pan.x = (canvas.x / s - (x1 - x0)) * 0.5f - x0;
-    g_pan.y = (canvas.y / s - (y1 - y0)) * 0.5f - y0;
+    // As the window lays them out (gui_logic.h FitView; laptop test of 1.2.0, 2026-12-22:
+    // it fitted the device boxes at the window's sides too, and never zoomed in).
+    const ar::gui::Fit f = ar::gui::FitView(LayBoxes(ui), canvas.x, canvas.y, ui.dpi, 80.0f, 24.0f, 12.0f);
+    g_zoom = f.zoom;
+    g_pan = ImVec2(-f.x, -f.y);
+    SaveIni();
+}
+
+void CenterBoxes(Ui& ui, ImVec2 canvas) {
+    if (ui.g.boxes.empty() || canvas.x <= 0.0f || canvas.y <= 0.0f) return;
+    const ar::gui::ViewAt v = ar::gui::CenterView(LayBoxes(ui), canvas.x, canvas.y, g_zoom, ui.dpi, {-g_pan.x, -g_pan.y});
+    g_pan = ImVec2(-v.x, -v.y);
     SaveIni();
 }
 
@@ -1858,7 +2334,7 @@ void UpdatePanel(Ui& ui) {
                                "setting, and starts it again; this window closes meanwhile.",
                                u.latest.c_str());
         } else if (u.job == "error") {
-            ImGui::PushStyleColor(ImGuiCol_Text, Col(0xff5c5c));
+            ImGui::PushStyleColor(ImGuiCol_Text, Col(Red()));
             ImGui::TextWrapped("The update did not go through: %s", u.error.c_str());
             ImGui::PopStyleColor();
             ImGui::Spacing();
@@ -1914,23 +2390,11 @@ void UpdatePanel(Ui& ui) {
     ImGui::EndPopup();
 }
 
-// The Update button at the toolbar's right end: it blinks while a new version
-// is out that has not been looked at yet.
-void UpdateButton(Ui& ui) {
+// The Update button at the top right: it blinks while a new version is out
+// that has not been looked at yet.
+void UpdateButton(Ui& ui, const std::string& label) {
     const UpdateInfo& u = ui.s.update;
-    if (!ui.s.up) return;
-    std::string label = "Update";
-    if (u.job == "downloading") label = "Updating " + std::to_string(u.percent) + "%";
-    else if (u.Busy()) label = "Updating...";
-    else if (u.behind > 0) label = u.seen ? "Update*" : "Update to " + u.latest;
-    const ImGuiStyle& st = ImGui::GetStyle();
-    const float w = ImGui::CalcTextSize(label.c_str()).x + st.FramePadding.x * 2.0f;
-    const float right = ImGui::GetWindowContentRegionMax().x;
-    ImGui::SameLine();
-    if (ImGui::GetContentRegionAvail().x < w) ImGui::NewLine();  // (a narrow window: on the next line)
-    else if (ImGui::GetCursorPosX() < right - w) ImGui::SetCursorPosX(right - w);
     const bool blink = u.behind > 0 && !u.seen && !u.Busy() && std::fmod(ImGui::GetTime(), 1.2) < 0.6;
-    label += "###update";
     if (Pill(label.c_str(), blink || u.Busy(),
              u.behind > 0 ? "A newer version is out: press to see it and update."
                           : "Updates: whether a newer version of Hovercraft Audio is out.")) {
@@ -2012,9 +2476,68 @@ void OpenOwnFile(Ui& ui, const wchar_t* name, const char* what) {
         ui.message = std::string(what) + (there ? " did not open: it is " : " is not there: it belongs at ") + Utf8(path) + ".";
 }
 
-void OpenSourcePage(Ui& ui) {
-    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Wide(kSourceUrl).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-        ui.message = std::string("The browser did not open: the source code is at ") + kSourceUrl + ".";
+// Our pages (owner, 2026-12-20): the video plays on our own site, not on YouTube.
+const char kWebsiteUrl[] = "https://hovercraftaudio.com/";
+const char kVideoUrl[] = "https://hovercraftaudio.com/devices/hovercraft-audio/#video";
+const char kChannelUrl[] = "https://www.youtube.com/@Samzpaul121";
+const char kPrivacyUrl[] = "https://hovercraftaudio.com/privacy/";
+const char kContactMail[] = "contact@hovercraftaudio.com";
+
+// Opens a page (or the mail program) in the browser; when it does not open, says where it is.
+void OpenLink(Ui& ui, const std::string& url, const std::string& what) {
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        ui.message = "It did not open: " + what + " is at " + (url.rfind("mailto:", 0) == 0 ? url.substr(7) : url) + ".";
+}
+
+void OpenSourcePage(Ui& ui) { OpenLink(ui, kSourceUrl, "the source code"); }
+
+// The program's icon, drawn in About (owner, 2026-12-20): made once from the
+// icon in the program, again after a device loss (DestroyDevice lets it go).
+extern ID3D11Device* g_dev;
+ID3D11ShaderResourceView* g_logo = nullptr;
+int g_logoPx = 0;
+
+ID3D11ShaderResourceView* Logo(int px) {
+    if (g_logo && g_logoPx == px) return g_logo;
+    if (g_logo) g_logo->Release();
+    g_logo = nullptr;
+    g_logoPx = px;
+    if (!g_dev) return nullptr;
+    HICON icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR));
+    if (!icon) return nullptr;
+    ICONINFO ii{};
+    std::vector<unsigned char> px4(static_cast<size_t>(px) * px * 4);
+    bool ok = false;
+    if (GetIconInfo(icon, &ii) && ii.hbmColor) {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+        bi.bmiHeader.biWidth = px;
+        bi.bmiHeader.biHeight = -px;  // top-down
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        HDC dc = GetDC(nullptr);
+        ok = GetDIBits(dc, ii.hbmColor, 0, static_cast<UINT>(px), px4.data(), &bi, DIB_RGB_COLORS) == px;
+        ReleaseDC(nullptr, dc);
+        for (size_t i = 0; i + 3 < px4.size(); i += 4) std::swap(px4[i], px4[i + 2]);  // BGRA -> RGBA
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    DestroyIcon(icon);
+    if (!ok) return nullptr;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = d.Height = static_cast<UINT>(px);
+    d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{px4.data(), static_cast<UINT>(px) * 4, 0};
+    ID3D11Texture2D* tex = nullptr;
+    if (FAILED(g_dev->CreateTexture2D(&d, &init, &tex))) return nullptr;
+    g_dev->CreateShaderResourceView(tex, nullptr, &g_logo);
+    tex->Release();
+    return g_logo;
 }
 
 void AboutPopup(Ui& ui) {
@@ -2026,12 +2549,29 @@ void AboutPopup(Ui& ui) {
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
     const float w = std::min(560.0f * ui.dpi, vp->WorkSize.x - 40.0f * ui.dpi);
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w);
+    const float logo = std::round(64.0f * ui.dpi);
+    if (ID3D11ShaderResourceView* l = Logo(static_cast<int>(logo))) {
+        ImGui::Image(reinterpret_cast<ImTextureID>(l), ImVec2(logo, logo));
+        ImGui::SameLine(0, 14.0f * ui.dpi);
+    }
+    ImGui::BeginGroup();
     ImGui::PushFont(ui.bold, 20.0f);
     ImGui::TextColored(Col(t.big), "Hovercraft Audio %s", AR_VERSION_TEXT);
     ImGui::PopFont();
+    ImGui::TextColored(Col(t.lit), "Made by Samz Paul");
+    ImGui::EndGroup();
     ImGui::TextWrapped("A free ASIO driver and audio router for Windows: several apps on one sound device at once, "
                        "and cables to send any channel anywhere.");
-    ImGui::TextWrapped("Made by Samz Paul.");
+    if (Pill("Website", false, kWebsiteUrl)) OpenLink(ui, kWebsiteUrl, "the website");
+    ImGui::SameLine();
+    if (Pill("Video", false, "How it works, a short video on our website.")) OpenLink(ui, kVideoUrl, "the video");
+    ImGui::SameLine();
+    if (Pill("YouTube", false, "Samz Paul's YouTube channel: videos of Hovercraft Audio with other apps.")) OpenLink(ui, kChannelUrl, "the channel");
+    ImGui::SameLine();
+    if (Pill("Privacy", false, "The privacy policy, on our website: your sound stays on your PC, and the only thing sent is the update check."))
+        OpenLink(ui, kPrivacyUrl, "the privacy page");
+    ImGui::SameLine();
+    if (Pill("Contact", false, "Write to contact@hovercraftaudio.com: questions, bugs, ideas.")) OpenLink(ui, std::string("mailto:") + kContactMail, "the address");
     ImGui::Spacing();
     ImGui::TextWrapped("Free software under the GNU General Public License version 3: you may use, share and change "
                        "it, and it comes with no warranty. Its source code is public.");
@@ -2051,7 +2591,9 @@ void AboutPopup(Ui& ui) {
     ImGui::TextColored(Col(t.hint), "ASIO is a registered trademark of Steinberg Media Technologies GmbH.");
     ImGui::Spacing();
     ImGui::TextColored(Col(t.label), "The MIT licence of Dear ImGui and the fonts above");
+    ImGui::PushStyleColor(ImGuiCol_Border, Col(t.muted));
     ImGui::BeginChild("##mit", ImVec2(w, 150.0f * ui.dpi), ImGuiChildFlags_Borders);
+    ImGui::PopStyleColor();
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextColored(Col(t.hint), "%s", kMitNotice);
     ImGui::PopTextWrapPos();
@@ -2060,60 +2602,230 @@ void AboutPopup(Ui& ui) {
     ImGui::EndPopup();
 }
 
-void Toolbar(Ui& ui) {
+// The round button at the top right, as on the website: a sun to the light look,
+// a moon to the dark one.
+bool LookButton() {
     const Theme& t = T();
-    ImGui::PushFont(ui.bold, 20.0f);
+    const float d = ImGui::GetFrameHeight();
+    const bool pressed = ImGui::InvisibleButton("##look", ImVec2(d, d));
+    const bool hover = ImGui::IsItemHovered();
+    const ImVec2 a = ImGui::GetItemRectMin();
+    const ImVec2 c(a.x + d * 0.5f, a.y + d * 0.5f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hover) dl->AddCircleFilled(c, d * 0.5f, U32(t.hover));
+    dl->AddCircle(c, d * 0.5f - 0.75f * g_dpi, U32(t.line), 0, 1.5f * g_dpi);
+    const ImU32 ink = U32(t.text);
+    if (t.dark) {
+        const float r = d * 0.13f;
+        dl->AddCircle(c, r, ink, 0, 1.5f * g_dpi);
+        for (int i = 0; i < 8; ++i) {
+            const float ang = static_cast<float>(i) * 0.7853982f;
+            const ImVec2 u(std::cos(ang), std::sin(ang));
+            dl->AddLine(ImVec2(c.x + u.x * r * 1.65f, c.y + u.y * r * 1.65f), ImVec2(c.x + u.x * r * 2.35f, c.y + u.y * r * 2.35f), ink,
+                        1.5f * g_dpi);
+        }
+    } else {
+        const float r = d * 0.23f;
+        dl->AddCircleFilled(c, r, ink);
+        dl->AddCircleFilled(ImVec2(c.x + r * 0.55f, c.y - r * 0.45f), r * 0.82f, U32(hover ? t.hover : t.bg));
+    }
+    ImGui::SetItemTooltip(t.dark ? "The light look (as the website's light mode)." : "The dark look (as the website's dark mode).");
+    return pressed;
+}
+
+// A tab, as the website's menu: capitals, a line under the one open.
+bool NavTab(const char* label, bool open, const unsigned* colour, const char* tip) {
+    const Theme& t = T();
+    const std::string s = Upper(Shown(label));
+    const float px = 14.0f * g_dpi, sp = px * 0.1f;
+    const ImVec2 size(CapsW(s, px, sp), ImGui::GetFrameHeight());
+    const bool pressed = ImGui::InvisibleButton(label, size);
+    const bool hover = ImGui::IsItemHovered();
+    const ImVec2 a = ImGui::GetItemRectMin(), z = ImGui::GetItemRectMax();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float ty = std::floor(a.y + (size.y - px) * 0.5f) - 1.0f;
+    DrawCaps(dl, ImVec2(a.x, ty), U32(colour ? *colour : open || hover ? t.text : t.label), s, px, sp);
+    if (open || hover) {
+        const float ly = std::floor(ty + px + 6.0f * g_dpi);
+        dl->AddLine(ImVec2(a.x, ly), ImVec2(z.x, ly), U32(open ? t.text : t.muted), 1.5f * g_dpi);
+    }
+    if (tip) ImGui::SetItemTooltip("%s", tip);
+    return pressed;
+}
+
+// Items of one row, each in the middle of the row's height; what does not fit
+// goes on a row of its own under it (a narrow window).
+struct RowFlow {
+    float x0, y, h, maxX;
+    bool first = true;
+    RowFlow(float rowH) : h(rowH) {
+        x0 = ImGui::GetCursorPosX();
+        y = ImGui::GetCursorPosY();
+        maxX = x0 + ImGui::GetContentRegionAvail().x;
+    }
+    void Place(float w, float ih, float gap) {
+        if (first) {
+            first = false;
+        } else {
+            ImGui::SameLine(0.0f, gap);
+            if (ImGui::GetCursorPosX() + w > maxX) {
+                y += h;
+                ImGui::SetCursorPosX(x0);
+            }
+        }
+        ImGui::SetCursorPosY(y + std::floor((h - ih) * 0.5f));
+    }
+    // At the row's right end (or the next row's, when it does not fit).
+    void PlaceRight(float w, float ih, float gap) {
+        ImGui::SameLine(0.0f, gap);
+        if (ImGui::GetCursorPosX() + w > maxX) y += h;
+        ImGui::SetCursorPosX(std::max(x0, maxX - w));
+        ImGui::SetCursorPosY(y + std::floor((h - ih) * 0.5f));
+    }
+    // The next item right after the last one, on the same row (Dear ImGui's
+    // SameLine alone goes back to the row's first line when the row wrapped).
+    void Next(float ih, float gap) {
+        ImGui::SameLine(0.0f, gap);
+        ImGui::SetCursorPosY(y + std::floor((h - ih) * 0.5f));
+    }
+    void End() {
+        ImGui::SetCursorPos(ImVec2(x0, y + h));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+    }
+};
+
+std::string UpdateLabel(const Ui& ui) {
+    const UpdateInfo& u = ui.s.update;
+    std::string label = "Update";
+    if (u.job == "downloading") label = "Updating " + std::to_string(u.percent) + "%";
+    else if (u.Busy()) label = "Updating...";
+    else if (u.behind > 0) label = u.seen ? "Update*" : "Update to " + u.latest;
+    return label + "###update";
+}
+
+// The top row, as the website's (the picture of 2026-12-22): the craft and the
+// name, the version, the tabs, and at the right the look, Update and About.
+void Header(Ui& ui) {
+    const Theme& t = T();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float dpi = ui.dpi;
+    RowFlow row(46.0f * dpi);
+    const float craftH = 30.0f * dpi;
+    row.Place(craftH * 1.32f, craftH, 0.0f);
+    ImGui::Dummy(ImVec2(craftH * 1.32f, craftH));
+    DrawCraft(dl, ImGui::GetItemRectMin(), craftH, U32(t.big));
+    ImGui::PushFont(ui.bold, 21.0f);
+    const float nameW = TextW("Hovercraft Audio");
+    row.Place(nameW, ImGui::GetFontSize(), 12.0f * dpi);
     ImGui::TextColored(Col(t.big), "Hovercraft Audio");
     ImGui::PopFont();
     // Its version, small (owner, 2026-12-12): which one a user has, at a look.
     {
         const std::string running = ui.s.up ? ui.s.update.version : std::string();
-        ImGui::SameLine();
-        ImGui::TextColored(Col(t.hint), "%s", ar::gui::VersionLabel(AR_VERSION_TEXT, running).c_str());
+        const std::string ver = Upper(ar::gui::VersionLabel(AR_VERSION_TEXT, running));
+        const float px = 11.0f * dpi, sp = px * 0.12f, padX = 9.0f * dpi, h = 22.0f * dpi;
+        const float w = CapsW(ver, px, sp) + 2.0f * padX;
+        row.Place(w, h, 12.0f * dpi);
+        ImGui::Dummy(ImVec2(w, h));
+        const ImVec2 a = ImGui::GetItemRectMin(), z = ImGui::GetItemRectMax();
+        dl->AddRect(a, z, U32(t.muted), h * 0.5f, 0, 1.0f);
+        DrawCaps(dl, ImVec2(a.x + padX, std::floor(a.y + (h - px) * 0.5f) - 1.0f), U32(t.label), ver, px, sp);
         ImGui::SetItemTooltip("%s", ar::gui::VersionTip(AR_VERSION_TEXT, running).c_str());
-        // About, beside it: who made it, the licences, the source code.
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_Text, Col(t.hint));
-        if (ImGui::SmallButton("About")) ImGui::OpenPopup("about");
-        ImGui::PopStyleColor(2);
-        ImGui::SetItemTooltip("Who made Hovercraft Audio, its licence, its source code, and the parts it is made with.");
-        AboutPopup(ui);
     }
 #if !(defined(AR_RELEASE) && AR_RELEASE)
-    ImGui::SameLine();
+    row.Place(TextW("(dev)"), ImGui::GetFontSize(), 8.0f * dpi);
     ImGui::TextColored(Col(t.hint), "(dev)");
 #endif
-    SameLineIfFits("Connect cables", 24.0f * ui.dpi);
-
-    std::string refused;
-    const auto connections = PlannedConnections(ui, &refused);
-    const auto disconnections = PlannedDisconnections(ui);
-    // Cables only (Hovercraft Audio itself goes on and off with the ON/OFF switch).
-    // Two chosen boxes that cannot be connected channel by channel: pressing says why.
-    if (Pill("Connect cables", !connections.empty(),
-             "Connect the chosen ports (an output and an input; Ctrl+press for more),\n"
-             "or the first chosen box's outputs to the second one's inputs.",
-             ui.s.up && (!connections.empty() || !refused.empty()))) {
-        if (connections.empty()) ui.message = refused;
-        else ConnectPairs(ui, connections);
+    // The tabs. New warnings or problems show on the Log's own: red with a
+    // problem among them, amber for warnings only (a device only unplugged).
+    const float tabGap = 30.0f * dpi;
+    const std::string logLabel =
+        ui.newProblems ? "Log (" + std::to_string(ui.newProblems) + " new)###log" : std::string("Log###log");
+    const unsigned logColour = ui.newErrors ? Red() : Amber();
+    const float tabPx = 14.0f * dpi;
+    float tabsW = 0.0f;
+    for (const char* l : {"Cables", "Settings"}) tabsW += CapsW(Upper(l), tabPx, tabPx * 0.1f) + tabGap;
+    tabsW += CapsW(Upper(Shown(logLabel.c_str())), tabPx, tabPx * 0.1f);
+    row.Place(tabsW, ImGui::GetFrameHeight(), 44.0f * dpi);
+    if (NavTab("Cables", ui.tab == 0, nullptr, "The cables between the apps and the device.")) ui.tab = 0;
+    row.Next(ImGui::GetFrameHeight(), tabGap);
+    if (NavTab("Settings", ui.tab == 1, nullptr, "Sample rate, buffer, microphone, Start with Windows.")) ui.tab = 1;
+    row.Next(ImGui::GetFrameHeight(), tabGap);
+    if (NavTab(logLabel.c_str(), ui.tab == 2, ui.newProblems ? &logColour : nullptr,
+               "What the router did; problems in red, with what to do about them."))
+        ui.tab = 2;
+    // At the right: the look, Update (while on) and About.
+    const float gap = 10.0f * dpi;
+    const std::string update = UpdateLabel(ui);
+    const float rightW = ImGui::GetFrameHeight() + gap + (ui.s.up ? PillW(update.c_str()) + gap : 0.0f) + PillW("About");
+    row.PlaceRight(rightW, ImGui::GetFrameHeight(), 24.0f * dpi);
+    if (LookButton()) {
+        g_look = t.dark ? 2 : 1;
+        g_lookChanged = true;
+        SaveIni();
     }
-    SameLineIfFits("Disconnect cables");
-    if (Pill("Disconnect cables", false, "Take out the chosen cable, or the cables between the chosen ports or boxes.",
-             ui.s.up && !disconnections.empty()))
-        DisconnectCables(ui, disconnections);
-    SameLineIfFits("Undo");
-    if (Pill("Undo", false, "Take back the last change (Ctrl+Z).", ui.s.up && !ui.undo.empty())) Undo(ui);
-    SameLineIfFits("Redo");
-    if (Pill("Redo", false, "Do again what Undo took back (Ctrl+Y).", ui.s.up && !ui.redo.empty())) Redo(ui);
-    AppSoundButton(ui);
-    SameLineIfFits("Center");
-    if (Pill("Center", false, "Fit every box in the window.")) Center(ui, ui.canvasSize);
-    SameLineIfFits("Zoom In");
-    if (Pill("Zoom In", false, "Bigger (or the mouse wheel).")) g_zoom = std::min(ar::gui::kZoomMax, g_zoom * 1.2f);
-    SameLineIfFits("Zoom Out");
-    if (Pill("Zoom Out", false, "Smaller (or the mouse wheel).")) g_zoom = std::max(ar::gui::kZoomMin, g_zoom / 1.2f);
-    UpdateButton(ui);
+    if (ui.s.up) {
+        row.Next(ImGui::GetFrameHeight(), gap);
+        UpdateButton(ui, update);
+    }
+    row.Next(ImGui::GetFrameHeight(), gap);
+    if (Pill("About", false, "Who made Hovercraft Audio, the website, a video, contact, its licence, its source code\n"
+                             "and the parts it is made with."))
+        ImGui::OpenPopup("about");
+    AboutPopup(ui);
+    row.End();
+}
+
+// A line across the whole window, between the top and what is under it.
+void RuleAcross() {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth();
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, p.y), ImVec2(x1, p.y), U32(T().muted), 1.0f);
+    ImGui::Dummy(ImVec2(0.0f, 4.0f * g_dpi));
+}
+
+// Under the top row: the cables' buttons (the Cables tab), a line across, and
+// the device row with how it runs.
+void Toolbar(Ui& ui) {
+    const Theme& t = T();
+    if (ui.tab == 0) {
+        std::string refused;
+        const auto connections = PlannedConnections(ui, &refused);
+        const auto disconnections = PlannedDisconnections(ui);
+        // Cables only (Hovercraft Audio itself goes on and off with the ON/OFF switch).
+        // Two chosen boxes that cannot be connected channel by channel: pressing says why.
+        if (Pill("Connect cables", !connections.empty(),
+                 "Connect the chosen ports (an output and an input; Ctrl+press for more),\n"
+                 "or the first chosen box's outputs to the second one's inputs.",
+                 ui.s.up && (!connections.empty() || !refused.empty()))) {
+            if (connections.empty()) ui.message = refused;
+            else ConnectPairs(ui, connections);
+        }
+        ImGui::SameLine();
+        if (ImGui::GetContentRegionAvail().x < PillW("Disconnect cables")) ImGui::NewLine();
+        if (Pill("Disconnect cables", false, "Take out the chosen cable, or the cables between the chosen ports or boxes.",
+                 ui.s.up && !disconnections.empty()))
+            DisconnectCables(ui, disconnections);
+        SameLineIfFits("Undo");
+        if (Pill("Undo", false, "Take back the last change (Ctrl+Z).", ui.s.up && !ui.undo.empty())) Undo(ui);
+        SameLineIfFits("Redo");
+        if (Pill("Redo", false, "Do again what Undo took back (Ctrl+Y).", ui.s.up && !ui.redo.empty())) Redo(ui);
+        Divider();
+        AppSoundButton(ui);
+        Divider();
+        // "Fit to window" was "Center" (owner, 2026-12-22: it fits every box);
+        // Center stays as well, for the middle at the same size.
+        SameLineIfFits("Center");
+        if (Pill("Center", false, "The boxes in the middle of the window, at the same size.")) CenterBoxes(ui, ui.canvasSize);
+        SameLineIfFits("Fit to window");
+        if (Pill("Fit to window", false, "Every box in the window, as big as it fits.")) FitToWindow(ui, ui.canvasSize);
+        SameLineIfFits("Zoom In");
+        if (Pill("Zoom In", false, "Bigger (or the mouse wheel).")) g_zoom = std::min(ar::gui::kZoomMax, g_zoom * 1.2f);
+        SameLineIfFits("Zoom Out");
+        if (Pill("Zoom Out", false, "Smaller (or the mouse wheel).")) g_zoom = std::max(ar::gui::kZoomMin, g_zoom / 1.2f);
+        ImGui::Dummy(ImVec2(0.0f, 2.0f * ui.dpi));
+    }
+    RuleAcross();
 
     RouterState& s = ui.s;
     if (!s.up) {
@@ -2128,7 +2840,7 @@ void Toolbar(Ui& ui) {
             // Off (not started yet, or quit by the icon by the clock): apps keep
             // "Hovercraft Audio" chosen and play straight to the device meanwhile.
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextColored(Col(t.accent), "Hovercraft Audio is off: apps on it play straight to %s.",
+            ImGui::TextColored(Col(Amber()), "Hovercraft Audio is off: apps on it play straight to %s.",
                                s.directDevice.empty() ? "the device" : s.directDevice.c_str());
             ImGui::PopTextWrapPos();
             SameLineIfFits("Start Hovercraft Audio");
@@ -2147,11 +2859,11 @@ void Toolbar(Ui& ui) {
         return;
     }
     const double ms = s.rate ? 1000.0 * s.frames / s.rate : 0.0;
-    ImGui::TextColored(Col(t.label), "Device");
-    ImGui::SameLine();
+    CapsLabel("Device", t.label);
+    ImGui::SameLine(0.0f, 12.0f * ui.dpi);
     // The device under the router: Windows' sound, or any ASIO driver on this PC.
     const std::string chosen = s.kind == "asio" ? s.asio : s.kind == "null" ? "Test clock" : "Windows sound";
-    ImGui::SetNextItemWidth(230.0f * ui.dpi);
+    ImGui::SetNextItemWidth(260.0f * ui.dpi);
     if (ImGui::BeginCombo("##device", chosen.c_str())) {
         for (const DeviceChoice& d : s.devices) {
             const bool on = d.kind == s.kind && (d.kind != "asio" || d.name == s.asio);
@@ -2192,29 +2904,71 @@ void Toolbar(Ui& ui) {
     std::snprintf(info, sizeof info, " %s \xC2\xB7 %d Hz \xC2\xB7 %d frames (%.1f ms)", s.device.empty() ? "(none)" : s.device.c_str(),
                   s.rate, s.frames, ms);
     SameLineIfRoom(TextW(info));
-    ImGui::TextColored(Col(t.hint), "%s", info);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(Col(t.label), "%s", info);
     if (g_seen.on) g_seen.rateR = ImGui::GetItemRectMax().x;
-    const char* clock = s.streaming ? " running" : " stopped";
-    SameLineIfRoom(TextW(clock));
-    ImGui::TextColored(s.streaming ? Col(t.lit) : Col(t.accent), "%s", clock);
-    ImGui::SetItemTooltip("Whether the router's clock is running on the device.");
-    char cpu[32], load[32], glitches[48];
-    std::snprintf(cpu, sizeof cpu, " CPU %.1f%%", s.cpu);
-    std::snprintf(load, sizeof load, " load %d%%", s.load);
-    std::snprintf(glitches, sizeof glitches, " glitches %lld", s.glitchesRecent);
-    SameLineIfRoom(TextW(cpu));
-    ImGui::TextColored(Col(t.hint), "%s", cpu);
-    ImGui::SetItemTooltip("How much of the computer's CPU the router itself uses (all cores together).");
-    SameLineIfRoom(TextW(load));
-    ImGui::TextColored(s.load >= 85 ? Col(t.accent) : Col(t.hint), "%s", load);
-    ImGui::SetItemTooltip("How much of one period the slowest cycle of the last second took, waiting for\n"
-                          "the apps included. Near 100%% a click is close: pick a bigger buffer.");
-    SameLineIfRoom(TextW(glitches));
-    ImGui::TextColored(s.glitchesRecent ? Col(t.accent) : Col(t.hint), "%s", glitches);
-    ImGui::SetItemTooltip(s.running == "asio"
-                              ? "Periods the router could not finish in time in the last 10 s (a click). 0 is right.\n%lld since the router started (device changes count too)."
-                              : "Times the device woke the router late in the last 10 s (a possible click). 0 is right.\n%lld since the router started (device changes count too).",
-                          s.glitches);
+    // How it runs, at the row's right end: small capitals over each value.
+    {
+        struct Stat {
+            const char* label;
+            std::string value;
+            unsigned colour;
+            std::string tip;
+            bool dot;
+        };
+        char cpu[32], load[32], glitches[32], glitchTip[260];
+        std::snprintf(cpu, sizeof cpu, "%.1f %%", s.cpu);
+        std::snprintf(load, sizeof load, "%d %%", s.load);
+        std::snprintf(glitches, sizeof glitches, "%lld", s.glitchesRecent);
+        std::snprintf(glitchTip, sizeof glitchTip,
+                      s.running == "asio" ? "Periods the router could not finish in time in the last 10 s (a click). 0 is right.\n"
+                                            "%lld since the router started (device changes count too)."
+                                          : "Times the device woke the router late in the last 10 s (a possible click). 0 is right.\n"
+                                            "%lld since the router started (device changes count too).",
+                      s.glitches);
+        const Stat stats[] = {
+            {"Status", s.streaming ? "Running" : "Stopped", s.streaming ? t.text : Amber(),
+             "Whether the router's clock is running on the device.", s.streaming},
+            {"CPU", cpu, t.text, "How much of the computer's CPU the router itself uses (all cores together).", false},
+            {"Load", load, s.load >= 85 ? Amber() : t.text,
+             "How much of one period the slowest cycle of the last second took, waiting for\n"
+             "the apps included. Near 100% a click is close: pick a bigger buffer.",
+             false},
+            {"Glitches", glitches, s.glitchesRecent ? Amber() : t.text, glitchTip, false},
+        };
+        const float lpx = 10.5f * ui.dpi, lsp = lpx * 0.14f, vpx = 16.0f * ui.dpi, dotW = 14.0f * ui.dpi;
+        const float gap = 26.0f * ui.dpi, h = ImGui::GetFrameHeight();
+        float widths[4], total = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const Stat& st = stats[i];
+            const float vw = ui.bold->CalcTextSizeA(vpx, FLT_MAX, 0.0f, st.value.c_str()).x + (st.dot ? dotW : 0.0f);
+            widths[i] = std::max(CapsW(Upper(st.label), lpx, lsp), vw);
+            total += widths[i] + (i ? gap : 0.0f);
+        }
+        ImGui::SameLine(0.0f, 24.0f * ui.dpi);
+        const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetContentRegionAvail().x < total) ImGui::NewLine();
+        else ImGui::SetCursorPosX(right - total);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int i = 0; i < 4; ++i) {
+            const Stat& st = stats[i];
+            if (i) ImGui::SameLine(0.0f, gap);
+            ImGui::InvisibleButton(st.label, ImVec2(widths[i], h));
+            ImGui::SetItemTooltip("%s", st.tip.c_str());
+            const ImVec2 a = ImGui::GetItemRectMin();
+            const float top = a.y + std::floor((h - (lpx + vpx + 2.0f * ui.dpi)) * 0.5f) - 1.0f;
+            DrawCaps(dl, ImVec2(a.x, top), U32(t.label), Upper(st.label), lpx, lsp);
+            float vx = a.x;
+            const float vy = top + lpx + 2.0f * ui.dpi;
+            if (st.dot) {
+                const ImVec2 c(a.x + 4.0f * ui.dpi, vy + vpx * 0.55f);
+                dl->AddCircleFilled(c, 7.0f * ui.dpi, U32(t.text, 0.14f));
+                dl->AddCircleFilled(c, 3.5f * ui.dpi, U32(t.text));
+                vx += dotW;
+            }
+            dl->AddText(ui.bold, vpx, ImVec2(vx, vy), U32(st.colour), st.value.c_str());
+        }
+    }
 
     // Buffer, sample rate, microphone and Start with Windows are in the
     // Settings tab now (owner, 2026-12-13); this row only says what plays.
@@ -2226,7 +2980,7 @@ void Toolbar(Ui& ui) {
     // Rate out of the window.)
     if (!s.error.empty() && s.kind == "asio") {
         const std::string warn = s.asio + " is not available: playing on Windows sound until it is.";
-        ImGui::TextColored(Col(kAmber), "%s", warn.c_str());
+        ImGui::TextColored(Col(Amber()), "%s", warn.c_str());
         if (g_seen.on) {
             g_seen.warnY = ImGui::GetItemRectMin().y;
             g_seen.warn = warn;
@@ -2234,12 +2988,31 @@ void Toolbar(Ui& ui) {
         ImGui::SetItemTooltip("Unplugged, or in use by another program. It stays chosen: Hovercraft Audio goes\n"
                               "back to it by itself as soon as it can start. The details are in the Log.");
     }
+    // An app asked for another sample rate (owner, 2026-12-20: FL Studio asked
+    // 44100 on a 48000 device and only FL said so): said here, under the row.
+    for (const AppInfo& a : s.apps) {
+        if (!a.asked || static_cast<int>(a.asked) == s.rate || !s.rate) continue;
+        const std::string shown = ar::gui::ShownAppName(a.name);
+        ImGui::TextColored(Col(Amber()), "%s", ar::AskedRateLine(shown, a.asked, static_cast<uint32_t>(s.rate)).c_str());
+        ImGui::SetItemTooltip("%s", ar::AskedRateHelp(shown, a.asked, static_cast<uint32_t>(s.rate)).c_str());
+    }
+    // One that asked, was told no and closed the driver (FL Studio): said until it
+    // is on the cables (laptop test of 1.1.0, 2026-12-22: FL did not get as far).
+    for (const AskInfo& k : s.asks) {
+        bool on = false;
+        for (const AppInfo& a : s.apps) on = on || a.name == k.app;
+        if (on || !s.rate) continue;
+        const std::string shown = ar::gui::ShownAppName(k.app);
+        ImGui::TextColored(Col(Amber()), "%s", ar::AskedRateLine(shown, k.rate, static_cast<uint32_t>(s.rate)).c_str());
+        ImGui::SetItemTooltip("%s\nIt closed Hovercraft Audio's driver, so it plays nothing until then.",
+                              ar::AskedRateHelp(shown, k.rate, static_cast<uint32_t>(s.rate)).c_str());
+    }
 }
 
 // Saves the cables as they are now under `name`, and says how it went.
 void SavePreset(Ui& ui, const std::string& name) {
     std::string why;
-    if (ar::gui::WritePreset(ar::gui::PresetFile(PresetDir(ui.s), name), RoutesText(ui.s.routes), why))
+    if (ar::gui::WritePreset(ar::gui::PresetFile(PresetDir(ui.s), name), RoutesText(ui.s.routes) + ar::gui::LinksText(g_links), why))
         ui.message = "Saved preset " + name + ".";
     else
         ui.message = "Preset " + name + " was not saved: " + why + ".";
@@ -2255,8 +3028,10 @@ void LoadPreset(Ui& ui, const std::string& name) {
         ui.message = "Preset " + name + " could not be read: nothing was changed.";
     else if (!ar::gui::PresetRoutes(text, routes, why))
         ui.message = "Preset " + name + " has a line that does not work (" + why + "): nothing was changed.";
-    else if (Apply(ui, routes, "Preset: " + name))
-        std::snprintf(ui.presetName, sizeof ui.presetName, "%s", name.c_str());
+    else {
+        const std::vector<ar::gui::Link> links = ar::gui::ParseLinks(text);
+        if (Apply(ui, routes, "Preset: " + name, &links)) std::snprintf(ui.presetName, sizeof ui.presetName, "%s", name.c_str());
+    }
 }
 
 // What is chosen, in a few words: to see the choice change.
@@ -2274,6 +3049,7 @@ std::string PickSignature(const Ui& ui) {
 
 void BottomBar(Ui& ui) {
     const Theme& t = T();
+    const float y0 = ImGui::GetCursorPosY();
     // The slider held is worked out each frame: set only while it was drawn,
     // it stayed held when the cable was let go of by a key (1.0.0 bug round,
     // 2026-12-13), and the window stopped reading the router.
@@ -2292,6 +3068,10 @@ void BottomBar(Ui& ui) {
         ImGui::SameLine();
         if (Pill("Disconnect all", true, "Take out every chosen cable at once (Delete). Ctrl+Z brings them back."))
             DisconnectCables(ui, PlannedDisconnections(ui));
+        ImGui::SameLine();
+        if (Pill("Link", false, "Link the chosen cables: one more level for all of them, at the bottom beside Save preset.\n"
+                                "Each cable keeps its own level as well. Ctrl+Z takes it back.", ui.multi.size() >= 2))
+            LinkCables(ui, MultiCables(ui));
         ImGui::SameLine();
         if (Pill("Clear choice", false, "Choose nothing (Esc).")) ClearPicks(ui);
         ImGui::SameLine();
@@ -2312,26 +3092,37 @@ void BottomBar(Ui& ui) {
         for (const Cable& x : ui.g.cables) n += x.route == c.route ? 1 : 0;
         ImGui::TextColored(Col(t.lit), "%s", ends.c_str());
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(220.0f * ui.dpi);
-        if (!wasEditing) ui.level = r.gainDb;
-        // A typed number stays within the slider (+20 went to the router, which refused it unseen).
-        ImGui::SliderFloat("##level", &ui.level, ar::gui::kLevelMin, ar::gui::kLevelMax, "%.1f dB", ImGuiSliderFlags_AlwaysClamp);
-        ui.levelEditing = ImGui::IsItemActive();
+        // A linked cable: the slider is its own level, the link adds to it.
+        const int li = ar::gui::LinkOf(g_links, ar::gui::CableKey(ui.g.boxes, c));
+        const float linkDb = li >= 0 ? g_links[static_cast<size_t>(li)].gainDb : 0.0f;
+        if (!wasEditing) ui.level = r.gainDb - linkDb;
         // A route with a '*' is the level for every app it matches, not "this
         // cable" (1.0.0 bug round, 2026-12-13).
-        ImGui::SetItemTooltip("%s", ar::gui::LevelTip(r, n).c_str());
-        if (ImGui::IsItemDeactivatedAfterEdit() && known) {
+        std::string tip = ar::gui::LevelTip(r, n);
+        if (li >= 0) {
+            char lt[200];
+            std::snprintf(lt, sizeof lt, "This cable's own level. Link %d adds %.1f dB to it: it plays at %.1f dB.\n", li + 1, linkDb,
+                          r.gainDb);
+            tip = lt + std::string(ar::gui::kLevelHow);
+        }
+        const LevelResult lv = LevelControl("level", &ui.level, 220.0f * ui.dpi, tip.c_str());
+        ui.levelEditing = lv.active;
+        if (lv.apply && known) {
             std::vector<ar::Route> routes = ui.s.routes;
-            routes[c.route].gainDb = ar::gui::LevelToSend(ui.level);
+            routes[c.route].gainDb = ar::gui::LevelToSend(ui.level + linkDb);
             // (The slider shows it: the route stays in this row.)
             if (Apply(ui, routes, "Level set.")) ui.messageSeen = ui.message.seq;
         }
         ImGui::SameLine();
         if (Pill("Disconnect", false, "Take out this cable (Delete).")) DisconnectCables(ui, {c});
         ImGui::SameLine();
+        if (li >= 0) {
+            ImGui::TextColored(Col(t.lit), "in Link %d", li + 1);
+            ImGui::SameLine();
+        }
         // What the router refused is said here: this row hid the message line.
         if (!ui.problem.empty())
-            ImGui::TextColored(Col(kRed), "%s", ui.problem.c_str());
+            ImGui::TextColored(Col(Red()), "%s", ui.problem.c_str());
         else if (said)
             ImGui::TextColored(Col(t.hint), "%s", ui.message.c_str());
         else
@@ -2347,18 +3138,18 @@ void BottomBar(Ui& ui) {
             OpenVolumeMixer(ui);
         ImGui::SameLine();
         if (said) ImGui::TextColored(Col(t.hint), "%s", ui.message.c_str());  // (the hint again when it is chosen again)
-        else ImGui::TextColored(Col(kAmber), "%s", ar::gui::SoundHint(name).c_str());
+        else ImGui::TextColored(Col(Amber()), "%s", ar::gui::SoundHint(name).c_str());
     } else {
         ImGui::TextColored(Col(t.hint), "%s",
-                           ui.message.empty() ? "Drag from a port to a port to connect. Draw a box on the empty space to choose several ports. "
-                                                "Right-drag across cables to choose several cables. Middle-drag or Space+drag moves around; the wheel zooms."
+                           ui.message.empty() ? "Drag from a port to a port to connect. Drag the empty space to move around (or middle-drag); the wheel zooms. "
+                                                "Ctrl+drag draws a box that chooses ports; right-drag across cables chooses cables."
                                               : ui.message.c_str());
     }
 
     // Presets: a name field and, beside it, a button that lists them all.
-    ImGui::TextColored(Col(t.label), "Preset");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(200.0f * ui.dpi);
+    CapsLabel("Preset", t.label);
+    ImGui::SameLine(0.0f, 12.0f * ui.dpi);
+    ImGui::SetNextItemWidth(220.0f * ui.dpi);
     const bool enter = ImGui::InputTextWithHint("##pname", "preset name", ui.presetName, sizeof ui.presetName,
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SetItemTooltip("The preset's name. Pick one from the list beside it to load it;\n"
@@ -2372,7 +3163,8 @@ void BottomBar(Ui& ui) {
         for (const Preset& p : kPresets) {
             if (ImGui::Selectable(p.name)) {
                 std::vector<std::string> errors;
-                if (Apply(ui, ar::ParseRoutes(p.text, errors), std::string("Preset: ") + p.name))
+                const std::vector<ar::gui::Link> none;
+                if (Apply(ui, ar::ParseRoutes(p.text, errors), std::string("Preset: ") + p.name, &none))
                     std::snprintf(ui.presetName, sizeof ui.presetName, "%s", p.name);
             }
             ImGui::SetItemTooltip("%s", p.tip);
@@ -2416,8 +3208,39 @@ void BottomBar(Ui& ui) {
             SavePreset(ui, name);
         }
     }
-    ImGui::SameLine();
-    ImGui::TextColored(Col(t.hint), "   ASIO is a registered trademark of Steinberg Media Technologies GmbH.");
+    // The links (owner, 2026-12-20): each its own level, here until Unlink.
+    ui.linkLevel.resize(g_links.size());
+    for (size_t i = 0; i < g_links.size(); ++i) {
+        const std::string name = "Link " + std::to_string(i + 1) + " (" + std::to_string(g_links[i].members.size()) + ")";
+        const float lpx = 11.5f * ui.dpi;
+        const float rowW = CapsW(Upper(name), lpx, lpx * 0.14f) + (150.0f + 84.0f + 12.0f + 8.0f) * ui.dpi + PillW("Unlink") +
+                           2.0f * ImGui::GetStyle().ItemSpacing.x;
+        if (i == 0) Divider();
+        SameLineIfRoom(rowW, 18.0f * ui.dpi);
+        CapsLabel(name.c_str(), t.text);
+        ImGui::SameLine(0.0f, 12.0f * ui.dpi);
+        ImGui::PushID(static_cast<int>(i));
+        if (!(wasEditing && ui.linkEditing == static_cast<int>(i))) ui.linkLevel[i] = g_links[i].gainDb;
+        char tip[300];
+        std::snprintf(tip, sizeof tip, "Link %zu: moves its %zu cables together, added to each cable's own level.\n%s Ctrl+Z takes it back.",
+                      i + 1, g_links[i].members.size(), ar::gui::kLevelHow);
+        const LevelResult lv = LevelControl("link", &ui.linkLevel[i], 150.0f * ui.dpi, tip);
+        if (lv.active) {
+            ui.levelEditing = true;
+            ui.linkEditing = static_cast<int>(i);
+        }
+        if (lv.apply) SetLinkLevel(ui, i, ui.linkLevel[i]);
+        ImGui::SameLine();
+        const bool unlink = Pill("Unlink", false, "End this link: each of its cables keeps the level it plays at.");
+        ImGui::PopID();
+        if (unlink) {
+            Unlink(ui, i);
+            break;
+        }
+    }
+    // (The ASIO trademark line is in About, the guide and the website, not here:
+    // owner, 2026-12-22, the first page names no ASIO.)
+    ui.bottomH = ImGui::GetCursorPosY() - y0;
 
     if (ui.openAsk) {
         ImGui::OpenPopup(!ui.askDelete.empty() ? "Delete preset?" : "Replace preset?");
@@ -2519,8 +3342,7 @@ void SettingsPanel(Ui& ui) {
     }
     const float labelW = 170.0f * ui.dpi, fieldW = 300.0f * ui.dpi;
     auto label = [&](const char* text) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(Col(t.label), "%s", text);
+        CapsLabel(text, t.label);
         ImGui::SameLine(labelW);
     };
     auto hint = [&](const char* text) {
@@ -2553,7 +3375,7 @@ void SettingsPanel(Ui& ui) {
     if (!s.chosen.note.empty()) {
         ImGui::SetCursorPosX(labelW);
         ImGui::PushTextWrapPos(labelW + 440.0f * ui.dpi);
-        ImGui::TextColored(Col(kAmber), "%s", s.chosen.note.c_str());
+        ImGui::TextColored(Col(Amber()), "%s", s.chosen.note.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
     }
@@ -2673,60 +3495,43 @@ void Frame(Ui& ui) {
     ImGui::Begin("main", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoBringToFrontOnFocus);
-    const float bottomH = ImGui::GetFrameHeightWithSpacing() * 2.7f;
+    // The bottom rows as tall as they were last drawn (a narrow window puts a
+    // link on a row of its own: the trademark went out of sight).
+    const float bottomH = ui.bottomH > 0.0f ? ui.bottomH : ImGui::GetFrameHeightWithSpacing() * 2.7f;
+    Header(ui);
     Toolbar(ui);
-    bool cables = true;
-    if (ImGui::BeginTabBar("tabs")) {
-        if (ImGui::BeginTabItem("Cables")) {
-            ImGui::BeginChild("graph", ImVec2(0, -bottomH), ImGuiChildFlags_None,
-                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            // The cables, and beside them at the top right, right under Update, the
-            // small On/Off switch (owner, 2026-12-11: the tall switch along the
-            // left was too big, and the tabs and cables there could be pressed
-            // into it).
-            const float switchW = 46.0f * ui.dpi, gapW = 6.0f * ui.dpi;
-            const ImVec2 area = ImGui::GetContentRegionAvail();
-            ImGui::BeginChild("cablesArea", ImVec2(std::max(1.0f, area.x - switchW - gapW), area.y), ImGuiChildFlags_None,
-                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-            Canvas(ui);
-            ImGui::EndChild();
-            ImGui::SameLine(0, gapW);
-            PowerSwitch(ui, std::min(area.y, 200.0f * ui.dpi));
-            ImGui::EndChild();
-            ImGui::EndTabItem();
+    const bool cables = ui.tab == 0;
+    if (ui.tab == 0) {
+        ImGui::BeginChild("graph", ImVec2(0, -bottomH), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        // The cables, and beside them at the right the On/Off switch (owner,
+        // 2026-12-11: the tall switch along the left was too big, and the tabs and
+        // cables there could be pressed into it).
+        const float switchW = 62.0f * ui.dpi, gapW = 12.0f * ui.dpi;
+        const ImVec2 area = ImGui::GetContentRegionAvail();
+        ImGui::BeginChild("cablesArea", ImVec2(std::max(1.0f, area.x - switchW - gapW), area.y), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        Canvas(ui);
+        ImGui::EndChild();
+        ImGui::SameLine(0, gapW);
+        PowerSwitch(ui, std::min(area.y, 300.0f * ui.dpi));
+        ImGui::EndChild();
+    }
+    if (ui.tab == 1) SettingsPanel(ui);
+    else ui.draft.editing = false;  // (left unsaved: the router's values next time)
+    if (ui.tab == 2) {
+        ui.logOpen = true;
+        ui.newProblems = ui.newErrors = 0;
+        // Looked at up to here: kept for the next opening (written when the
+        // tab is left, and when the window closes).
+        if (ui.logPid) {
+            g_logSeenPid = ui.logPid;
+            g_logSeenSeq = ui.logSeq;
         }
-        if (ImGui::BeginTabItem("Settings")) {
-            cables = false;
-            SettingsPanel(ui);
-            ImGui::EndTabItem();
-        } else {
-            ui.draft.editing = false;  // (left unsaved: the router's values next time)
-        }
-        // New warnings or problems show on the tab itself: red with a problem
-        // among them, amber for warnings only (a device that is only unplugged).
-        const std::string label =
-            ui.newProblems ? "Log (" + std::to_string(ui.newProblems) + " new)###log" : std::string("Log###log");
-        if (ui.newProblems) ImGui::PushStyleColor(ImGuiCol_Text, Col(ui.newErrors ? kRed : kAmber));
-        const bool open = ImGui::BeginTabItem(label.c_str());
-        if (ui.newProblems) ImGui::PopStyleColor();
-        ImGui::SetItemTooltip("What the router did; problems in red, with what to do about them.");
-        if (open) {
-            cables = false;
-            ui.logOpen = true;
-            ui.newProblems = ui.newErrors = 0;
-            // Looked at up to here: kept for the next opening (written when the
-            // tab is left, and when the window closes).
-            if (ui.logPid) {
-                g_logSeenPid = ui.logPid;
-                g_logSeenSeq = ui.logSeq;
-            }
-            LogPanel(ui);
-            ImGui::EndTabItem();
-        } else {
-            if (ui.logOpen) SaveIni();
-            ui.logOpen = false;
-        }
-        ImGui::EndTabBar();
+        LogPanel(ui);
+    } else {
+        if (ui.logOpen) SaveIni();
+        ui.logOpen = false;
     }
     if (cables) {
         BottomBar(ui);
@@ -2750,6 +3555,7 @@ float g_newDpi = 0.0f;  // the window went to a screen of another scale (0: no)
 // Sizes for the screen's scale: Dear ImGui's style made again and scaled, and
 // its fonts at that scale.
 void ApplyScale(float dpi) {
+    g_dpi = dpi;
     ImGuiStyle& style = ImGui::GetStyle();
     style = ImGuiStyle();
     ApplyTheme();
@@ -2852,6 +3658,9 @@ bool CreateDevice(HWND hwnd) {
 
 void DestroyDevice() {
     ReleaseTarget();
+    if (g_logo) g_logo->Release();
+    g_logo = nullptr;
+    g_logoPx = 0;
     if (g_swap) g_swap->Release();
     if (g_ctx) g_ctx->Release();
     if (g_dev) g_dev->Release();
@@ -2881,6 +3690,11 @@ bool RemakeDevice(HWND hwnd) {
 }
 
 LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // The hand stays when Windows asks for the cursor again (a mouse move).
+    if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT && g_hand && g_handCursor[g_hand]) {
+        SetCursor(g_handCursor[g_hand]);
+        return TRUE;
+    }
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return true;
     switch (msg) {
         case WM_SIZE:
@@ -2900,6 +3714,11 @@ LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
+        case WM_SETTINGCHANGE:
+            // Windows switched between dark and light: followed until the round
+            // button picked a look.
+            if (g_look == 0 && lp && std::wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) g_lookChanged = true;
+            break;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
@@ -2950,6 +3769,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     WNDCLASSEXW wc{sizeof wc, CS_CLASSDC, WndProc, 0, 0, inst, nullptr, nullptr, nullptr, nullptr, kClass, nullptr};
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    // (The hands at the cursor size Windows uses: dev/make-cursors.py.)
+    g_handCursor[1] = static_cast<HCURSOR>(LoadImageW(inst, MAKEINTRESOURCEW(2), IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE));
+    g_handCursor[2] = static_cast<HCURSOR>(LoadImageW(inst, MAKEINTRESOURCEW(3), IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE));
     RegisterClassExW(&wc);
     // Within the screen's work area: on a small screen, or a big scale, the
     // window ran past its bottom and right edges (review, 2026-12-12).
@@ -2962,7 +3784,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         winX = std::clamp(static_cast<int>(wa.left) + 100, static_cast<int>(wa.left), static_cast<int>(wa.right) - winW);
         winY = std::clamp(static_cast<int>(wa.top) + 60, static_cast<int>(wa.top), static_cast<int>(wa.bottom) - winH);
     }
+    // The window's settings first: its look colours the title bar before it shows.
+    if (!g_seen.on) LoadIni();
+    ResolveTheme();
     HWND hwnd = CreateWindowW(kClass, AR_NAME_W, WS_OVERLAPPEDWINDOW, winX, winY, winW, winH, nullptr, nullptr, inst, nullptr);
+    g_hwnd = hwnd;
+    TitleBarLook();
     if (!CreateDevice(hwnd)) {
         DestroyDevice();
         UnregisterClassW(kClass, inst);
@@ -2977,7 +3804,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    if (!g_seen.on) LoadIni();
     ApplyScale(dpi);
     Ui ui;
     ui.dpi = dpi;
@@ -2990,6 +3816,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     // Bengali, Chinese, Japanese, Korean... (a preset's name, an app's) where
     // Segoe UI has no letter for them, in both fonts (1.0.0 bug round, 2026-12-13).
     MergeFallbackFonts(io.Fonts, regular, ui.bold);
+    g_bold = ui.bold;
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_dev, g_ctx);
 
@@ -3080,6 +3907,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                 continue;
             }
         }
+        if (g_lookChanged) {  // (the round button, or Windows' own setting)
+            g_lookChanged = false;
+            ResolveTheme();
+            ApplyScale(ui.dpi);
+            TitleBarLook();
+        }
         if (g_newDpi > 0.0f) {
             ui.dpi = g_newDpi;
             ApplyScale(g_newDpi);
@@ -3088,7 +3921,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
+        g_hand = 0;  // (Frame sets it while the cables' area is shown)
         Frame(ui);
+        ShowHand();
         ImGui::Render();
         const ImVec4 bg = Col(T().bg);
         const float clear[4] = {bg.x, bg.y, bg.z, 1.0f};

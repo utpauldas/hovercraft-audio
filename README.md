@@ -35,8 +35,8 @@ new in each version: [RELEASE-NOTES.md](RELEASE-NOTES.md).
 An app that plays through Windows sound (a browser, Spotify, a video call)
 does not use ASIO, but its own sound can come in as a box with two outputs
 (left, right) and be cabled like any other source: into Live's inputs, into
-OBS (with an ASIO input plugin for OBS, driver "Hovercraft"), to the device's
-outputs. In the
+OBS Studio (33.1 and later, with its own ASIO input, driver "Hovercraft"), to the
+device's outputs. In the
 window: **App sound...** lists the apps that have sound in Windows now; pick
 one. Its cables are written `sound:<program>/out/1-2`, for example
 `sound:chrome/out/1-2 -> Ableton Live 12 Suite/in/3-4`. Up to 8 apps' sound at
@@ -137,7 +137,7 @@ The installed version and the dev build have different names everywhere
 | Driver | `src/driver` | A 64-bit ASIO driver (DLL). Gives each app a slot in the router's shared memory and calls the app every cycle. While no router runs, it plays the app straight to the chosen device itself. |
 | Router | `src/router` | A background program with an icon by the clock. Owns the real sound device (Windows sound, or any ASIO driver: `asio_device.cpp`) and its clock; moves audio between apps every buffer. Remembers the chosen device in `device.txt`. Looks for updates and installs them (`updater.cpp`, rules in `src/common/update_logic.h`). |
 | Setup | `src/setup` | `hovercraft_audio_setup.exe`: one file with every program inside; installs, updates, removes (see Installing). |
-| Window | `src/gui` | `hovercraft_audio_gui.exe` (the desktop and Start menu icon): starts the router when it is not running; a cable patchbay like QjackCtl's Graph. Every app is a box with only the channels it has turned on, inputs left, outputs right; drag cables, or choose ports (draw a box around several, or Ctrl+press) and drag one of them or press Connect cables / Disconnect cables; the On/Off switch at its top right, under Update, turns Hovercraft Audio on and off; right-drag across cables to choose several; a chosen cable's level; undo; presets; the router's CPU, load and lost periods; a Log tab with problems in red and what to do; five colour themes. |
+| Window | `src/gui` | `hovercraft_audio_gui.exe` (the desktop and Start menu icon): starts the router when it is not running; a cable patchbay like QjackCtl's Graph. Every app is a box with only the channels it has turned on, inputs left, outputs right; drag cables, or choose ports (Ctrl+drag a box around several, or Ctrl+press); drag the empty space to move the view and drag one of them or press Connect cables / Disconnect cables; the On/Off switch at its top right, under Update, turns Hovercraft Audio on and off; right-drag across cables to choose several; a chosen cable's level; undo; presets; the router's CPU, load and lost periods; a Log tab with problems in red and what to do; five colour themes. |
 | Control | `src/tools/ctl.cpp` | `hovercraft_audio_ctl status`, `devices`, `device asio <name>`, `add "<route>"`, `routes`, `config frames=128`, `config capture=0\|1` (the microphone on Windows sound), `sounds`, `capture add <program>`, `capture del <program>`, `update [check\|on\|off\|install]`. |
 | Tests | `src/tests`, `tests/` | A test host that opens the driver like a music app and checks every sample. |
 

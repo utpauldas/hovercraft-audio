@@ -9,7 +9,7 @@
 //                [--no-timeinfo] [--ins <n>] [--outs <n>]
 //                [--restart-on-reset none|buffers|full] [--set-rate <hz>]
 //                [--send-nan 1-32] [--dispose-in-callback <n>]
-//                [--pause-at <s>:<ms>]
+//                [--pause-at <s>:<ms>] [--only-ask <hz>]
 //
 // The counting signal: output sample n carries ((position + n) & 0xFFFF) / 65536,
 // where position is the router's sample position. The receiver decodes it, so
@@ -41,6 +41,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,6 +76,8 @@ IASIO* g_drv = nullptr;
 std::wstring g_dll, g_registered;  // how the driver was first opened (a full restart does the same)
 long g_frames = 0;
 double g_rate = 48000;
+long g_sampleType = ASIOSTFloat32LSB;  // as the driver gives it (whole numbers: ASIOSTInt32LSB)
+float g_tmp[16384];                    // one channel as floats, for whole-number buffers
 ASIOBufferInfo g_bufs[64];
 int g_numBufs = 0;
 int g_useIn = -1, g_useOut = -1;  // channels to turn on (default: all)
@@ -126,9 +129,14 @@ void Process(long index, uint64_t pos) {
     g_lastQpc = now.QuadPart;
     ++g_callbacks;
 
+    const bool whole = g_sampleType == ASIOSTInt32LSB;
     for (int i = 0; i < g_numBufs; ++i) {
         ASIOBufferInfo& bi = g_bufs[i];
-        float* buf = static_cast<float*>(bi.buffers[index]);
+        // Whole numbers (full scale 2^31): read into floats, written back from them.
+        int32_t* ints = static_cast<int32_t*>(bi.buffers[index]);
+        float* buf = whole ? g_tmp : static_cast<float*>(bi.buffers[index]);
+        if (whole && bi.isInput)
+            for (long n = 0; n < g_frames; ++n) buf[n] = static_cast<float>(ints[n] / 2147483648.0);
         const int ch = static_cast<int>(bi.channelNum);
         if (bi.isInput) {
             if (!Has(g_recv, ch)) continue;
@@ -171,6 +179,11 @@ void Process(long index, uint64_t pos) {
             if (Has(g_nan, ch)) {
                 for (long n = 0; n < g_frames; ++n) buf[n] = std::numeric_limits<float>::quiet_NaN();
             }
+            if (whole)
+                for (long n = 0; n < g_frames; ++n) {
+                    const double d = std::isfinite(buf[n]) ? buf[n] * 2147483648.0 : 0.0;
+                    ints[n] = d >= 2147483647.0 ? INT32_MAX : d <= -2147483648.0 ? INT32_MIN : static_cast<int32_t>(std::lrint(d));
+                }
         }
     }
     if (g_slowMs) Sleep(static_cast<DWORD>(g_slowMs));
@@ -315,6 +328,11 @@ void ReadFormat() {
     g_drv->getChannels(&in, &out);
     g_drv->getSampleRate(&g_rate);
     g_frames = pref;
+    ASIOChannelInfo ci;
+    std::memset(&ci, 0, sizeof ci);
+    ci.channel = 0;
+    ci.isInput = ASIOFalse;
+    if (g_drv->getChannelInfo(&ci) == ASE_OK) g_sampleType = ci.type;
     if (g_useIn >= 0 && g_useIn < in) in = g_useIn;
     if (g_useOut >= 0 && g_useOut < out) out = g_useOut;
     g_numBufs = 0;
@@ -421,6 +439,7 @@ int wmain(int argc, wchar_t** argv) {
     int openClose = 0;
     int looks = 0;  // --looks: only look, as PortAudio does (butt's settings)
     double pauseAt = 0;  // --pause-at
+    double onlyAsk = 0;  // --only-ask
     int pauseMs = 0;
     for (int i = 1; i < argc; ++i) {
         const std::wstring a = argv[i];
@@ -446,6 +465,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--ins") g_useIn = std::atoi(next().c_str());
         else if (a == L"--outs") g_useOut = std::atoi(next().c_str());
         else if (a == L"--set-rate") setRate = std::atof(next().c_str());
+        else if (a == L"--only-ask") onlyAsk = std::atof(next().c_str());
         else if (a == L"--dispose-in-callback") g_disposeAt = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == L"--pause-at") {
             const std::string p = next();
@@ -533,6 +553,15 @@ int wmain(int argc, wchar_t** argv) {
         return 3;
     }
     const std::string firstClock = ClockSource(g_drv);
+    if (onlyAsk > 0) {
+        // As FL Studio does with a rate the driver does not take: asks, is told no,
+        // and closes the driver without making buffers.
+        const ASIOError e = g_drv->canSampleRate(onlyAsk);
+        std::printf("can_rate_result=%ld\n", static_cast<long>(e));
+        g_drv->Release();
+        g_drv = nullptr;
+        return 0;
+    }
     if (info) PrintInfo(g_drv);
     if (setRate > 0) {
         // An app asking for another rate: Hovercraft Audio never changes a device's own.
@@ -616,6 +645,7 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("callbacks=%llu\nexpected_callbacks=%.0f\nmax_gap_ms=%.2f\nreset_asked=%d\n",
                 static_cast<unsigned long long>(g_callbacks.load()), expected, g_maxGapMs, g_resetAsked.load() ? 1 : 0);
     std::printf("restarts=%d\nclock_source=%s\nfirst_clock_source=%s\n", g_restarts, clockNow.c_str(), firstClock.c_str());
+    std::printf("sample_type=%ld\n", g_sampleType);
     if (g_disposeAt) {
         std::printf("disposed_in_callback=%d\ndispose_call_ms=%.2f\ndispose_restarted=%d\ncallbacks_after_dispose=%llu\n",
                     g_disposedInCb.load() ? 1 : 0, g_disposeCallMs, disposeRestarted ? 1 : 0,

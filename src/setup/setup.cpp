@@ -763,6 +763,13 @@ bool MachineInstall(bool update, std::string& err) {
     const fs::path gui = dir / AR_GUI_EXE;
     const bool menu = MakeShortcut(ShortcutPath(), gui);
     const bool desk = MakeShortcut(DesktopShortcutPath(), gui);
+    // Windows keeps the icons it has shown: after the update from 1.0.0 the
+    // desktop icon stayed the old picture while the one by the clock was new
+    // (owner, studio PC, 2026-12-22). Tell it the shortcuts and the program
+    // changed, and to draw its icons again (what installers do for this).
+    for (const fs::path& f : {ShortcutPath(), DesktopShortcutPath(), gui})
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, f.c_str(), nullptr);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, nullptr, nullptr);
     Step(menu && desk ? "In Windows' Apps list; its icon \"" AR_NAME "\" on the desktop and in the Start menu"
          : menu       ? "In Windows' Apps list and the Start menu (the desktop icon could not be made)"
          : desk       ? "In Windows' Apps list and on the desktop (the Start menu icon could not be made)"
@@ -1148,8 +1155,10 @@ void Frame(App& a) {
             Hint("Off: Hovercraft Audio starts only from its icon on the desktop or in the Start menu. "
                  "While it is off, apps on it play straight to the device.");
             ImGui::Checkbox("Look for updates once a week", &a.ch.updates);
+            // Privacy, said during the install (owner, 2026-12-20).
             Hint("Its Update button then downloads and installs a new version. A look sends only: a random number "
-                 "made for this install, the app's name, its version and \"Windows\".");
+                 "made for this install, the app's name, its version and \"Windows\". Nothing else leaves this "
+                 "computer, your sound neither. Privacy policy: hovercraftaudio.com/privacy");
             ImGui::Spacing();
             ImGui::TextColored(Col(kHint), "Installs into %s", Utf8(InstallDir().wstring()).c_str());
             Bottom(btnH);

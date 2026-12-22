@@ -6,7 +6,9 @@ music apps (Ableton Live, VirtualDJ, FL Studio, REAPER, any ASIO app) can use
 the same sound device at the same time, and cables in its window send any
 channel of any app anywhere: to the speakers, or into another app.
 
-Website: https://hovercraftaudio.com
+Website: https://hovercraftaudio.com (a short video, and a guide for each app:
+https://hovercraftaudio.com/guides/)
+Questions, bugs, ideas: contact@hovercraftaudio.com
 
 You need: Windows 10 (version 1803 or later) or 11, 64-bit. Apps must be 64-bit (the driver is
 64-bit only). Bringing in an app's own Windows sound (see below) needs
@@ -60,8 +62,21 @@ In each app's audio settings, choose the driver type ASIO and the device
 - FL Studio: Options > Audio settings: Device "Hovercraft".
 - REAPER: Options > Preferences > Audio > Device: ASIO, driver "Hovercraft".
 - VirtualDJ: Settings > Audio: ASIO, driver "Hovercraft".
-- OBS Studio: OBS has no ASIO input of its own; an ASIO input plugin for OBS
-  can open "Hovercraft".
+- OBS Studio 33.1 and later: Sources > + > ASIO input, ASIO Drivers "Hovercraft",
+  OBS Channel 1 "In 1", OBS Channel 2 "In 2"; then cable an app into OBS's
+  in1-in2. (Older OBS versions have no ASIO input of their own.)
+- A synth or sampler on its own (its standalone program: Arturia Pigments,
+  Kontakt, ...): in its Audio settings choose ASIO and "Hovercraft", like a
+  DAW. Its box appears in the window: cable its outputs to Device out, or into
+  Live or another app. It needs no input (leave its inputs off), and its MIDI
+  keyboard or controller goes to it as before: Hovercraft Audio carries only
+  the sound.
+- SynthMaster 3 on its own: Edit > I/O Setup: Output Device "Hovercraft",
+  Left Output "Out 01", Right Output "Out 02", Sampling Rate the one Hovercraft
+  Audio plays at (48 kHz on most computers), OK (if it asks, start it again).
+  It sees 16 inputs and outputs, named so its I/O Setup keeps your choice.
+- A plug-in inside Live, FL Studio or another app needs nothing more: its
+  sound comes out of that app's box.
 
 An app that was already open when Hovercraft Audio was installed may need to
 be started again before it lists "Hovercraft".
@@ -79,12 +94,46 @@ right. "Device in" and "Device out" are the sound device itself.
   the device's inputs 1-2 go to every app's inputs 1-2 (on Windows sound only
   while the Microphone is on in the Settings tab).
 - To connect: drag from an output port to an input port. Or choose ports
-  (Ctrl+click, or draw a box around several) and press "Connect cables".
+  (Ctrl+click, or Ctrl+drag a box around several) and press "Connect cables".
 - To disconnect: choose a cable (click it, or right-drag across several) and
   press "Disconnect cables", or use the right-click menu.
-- A chosen cable has its own level (in dB).
-- Undo and Redo are at the top. Middle-drag (or Space + drag) moves the view;
-  the mouse wheel zooms.
+- A chosen cable has its own level (in dB): drag the slider, or type a number
+  in the box beside it (then Enter); double-click the slider for 0 dB.
+- "Device in" starts half way down the left side of the window and "Device
+  out" half way down the right side; the apps come one after another between
+  them, in as many rows as the window needs, and no box lands on another. Any
+  box you drag (the device boxes too) stays where you put it; double-click its
+  title to put it back. Cables run under the boxes. The window opens at a zoom
+  where the boxes are easy to read.
+- Undo and Redo are at the top. Drag the empty space to move the whole view
+  (the cursor is a hand there), or middle-drag; the mouse wheel zooms. "Fit to window" makes every box fit in the window, as
+  big as it can; "Center" keeps the size and puts the boxes you moved in the
+  middle.
+- The round button at the top right switches between the dark and the light
+  look. Until it is pressed, the window follows Windows' own dark or light
+  setting.
+
+Linking cables (one level for several, for example an app's left and right):
+
+- Choose the cables (right-drag across them), then right-click and pick "Link
+  these cables", or press "Link" in the bottom row.
+- Each cable keeps its own level: choose one cable and its slider is its own
+  level ("in Link 1" beside it).
+- The link gets one more level of its own at the bottom, to the right of "Save
+  preset" ("Link 1 (2)": link 1, two cables). It moves all of its cables
+  together, added to each cable's own level.
+- "Unlink" (beside the link's level, or in a linked cable's right-click menu)
+  ends the link. The sound does not jump: each cable keeps the level it plays
+  at, as its own.
+- Several links at once, each with its own level; a cable is in one link only.
+- Links are kept when Hovercraft Audio starts again, saved in presets, and
+  Ctrl+Z (Undo) takes a link, an unlink or a level change back.
+- An app that is closed: the link's level moves its cables too, so they are
+  right when it opens again.
+- The first cables (every app's outputs 1-2 to Device out) are one cable for
+  every app. Linking one app's cables takes them out of it, as disconnecting
+  does: apps opened later then need their cable to Device out drawn by hand.
+  The window says so when it happens.
 
 Example - VirtualDJ into Live: connect VirtualDJ's outputs to Live's inputs
 3-4, and in Live set an audio track's input to "3/4". The preset
@@ -104,8 +153,8 @@ call) do not use ASIO. Their sound can still come in as a box:
 1. Start the app and let it play something.
 2. In the window press "App sound..." and pick the app.
 3. A box "Sound: <app>" appears with two outputs (left, right). Cable it like
-   any other: into Live's inputs, to the speakers (or into OBS, with an ASIO
-   input plugin for OBS).
+   any other: into Live's inputs, to the speakers, or into OBS (33.1 and later,
+   with its own ASIO input).
 
 Up to 8 such boxes. They are remembered and come back when the app runs again.
 
@@ -163,13 +212,25 @@ Which version you have: beside the name at the top of the window.
   app's output set to channels 1-2?
 - An app does not list "Hovercraft": it is a 32-bit app, or it was open during
   the install (start it again).
-- An app says the sample rate cannot be set: set the app to the rate the
-  Settings tab shows, or choose the app's rate there.
+- An app says the sample rate cannot be set (FL Studio at 44100 Hz while
+  Hovercraft Audio plays at 48000 Hz, say): the window says so in orange under
+  its top line. Set the app to the rate the window shows, or choose the app's
+  rate in the Settings tab (then every app plays at it).
 - No microphone in the apps: turn the Microphone on in the Settings tab,
   and allow desktop apps to use the microphone in Windows' Privacy settings.
 - A program is missing or the setup says it could not write a file: an
   antivirus may have removed or blocked it; run the setup again.
-- Crackles: a larger Buffer. The top line of the window shows the CPU and load.
+- Crackles: a larger Buffer. The top line of the window shows the CPU and load;
+  the Log says which app was late.
+- Crackles after an update, and the Log says an app was "late": start that app
+  again (it gets the new driver only then).
+- Crackles on a laptop that still come (the Log says an app was "late"):
+  Windows may be slowing the processor down. In Control Panel > Power Options
+  > Change plan settings > Change advanced power settings > Processor power
+  management > Minimum processor state, set "Plugged in" to 100 %.
+- An app says "Unsupported ASIO channel type" (or sample type): it may take
+  whole-number samples only. Write to contact@hovercraftaudio.com with its
+  name: SynthMaster gets those already.
 - Heard twice: see section 5.
 - The window's "Log" tab says what Hovercraft Audio did, with problems in red
   and what to do. "Copy all" puts it on the clipboard to send to whoever helps.

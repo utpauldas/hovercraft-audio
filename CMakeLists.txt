@@ -25,7 +25,7 @@ include_directories(res)
 # which CMake does not see: without this a new version kept the old one in the
 # files' Properties (0.2.1 installed showed 0.2.0 and 0.1.0, 2026-12-11).
 set_source_files_properties(res/router.rc res/gui.rc res/setup.rc res/driver.rc res/ctl.rc PROPERTIES
-  OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/res/version.h;${CMAKE_SOURCE_DIR}/res/app.rc;${CMAKE_SOURCE_DIR}/res/setup.manifest")
+  OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/res/version.h;${CMAKE_SOURCE_DIR}/res/app.rc;${CMAKE_SOURCE_DIR}/res/setup.manifest;${CMAKE_SOURCE_DIR}/res/hovercraft_audio.ico;${CMAKE_SOURCE_DIR}/res/hand_open.cur;${CMAKE_SOURCE_DIR}/res/hand_closed.cur")
 add_compile_options(-Wall -Wno-unknown-pragmas -Wno-missing-braces)
 # Everything static: the driver runs inside other people's apps and must not
 # need any DLL of ours or of the compiler's.

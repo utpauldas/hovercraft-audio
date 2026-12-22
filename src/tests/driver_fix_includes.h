@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "../common/sample_format.h"
 #include "../driver/driver_logic.h"
 #include "../router/asio_util.h"
 

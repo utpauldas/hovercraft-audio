@@ -47,7 +47,9 @@
 #include <thread>
 #include <vector>
 
+#include "../common/full_speed.h"
 #include "../common/protocol.h"
+#include "../common/rates.h"
 #include "../common/routes.h"
 #include "../common/state.h"
 #include "app_capture.h"
@@ -238,6 +240,17 @@ int SoundIndexLocked(const std::string& exe) {
 
 // What the clock thread found when it last opened the device (for status).
 std::mutex g_devInfoMutex;
+
+// The last app that asked for a rate it did not get and closed the driver
+// (rates.h RateToTell, "asked" from the driver): said in the window for 10 minutes.
+struct LastAsk {
+    std::string app;
+    uint32_t rate = 0;
+    ULONGLONG at = 0;
+};
+std::mutex g_askMutex;
+LastAsk g_lastAsk;
+std::vector<ar::AskWait> g_askWaiting;  // asked, not said yet (rates.h AskAdd): g_askMutex
 std::string g_deviceError;     // empty: opened as chosen
 uint32_t g_devMinFrames = 0, g_devMaxFrames = 0;
 std::vector<uint32_t> g_devRates;  // rates the device can be set to (empty: any)
@@ -620,6 +633,8 @@ struct Cycler {
     uint32_t frames = 0, devIn = 0, devOut = 0;
     HANDLE deadline = nullptr;
     LONGLONG budget100ns = 0;
+    int64_t budgetTicks = 0;  // the same in QueryPerformanceCounter ticks
+    bool spin = false;        // wait for the apps awake (enough processors)
     int64_t lateTicks = 0, lastWake = 0;
     uint64_t c = 0, samplePos = 0, glitchBase = 0;
 
@@ -706,7 +721,36 @@ struct Cycler {
             waitSlot[nWait] = s;
             ++nWait;
         }
-        // 3. Wait for them, until the deadline.
+        // 3. Wait for them, until the deadline. Awake, where there are processors
+        // enough: on a nearly idle laptop the processor fell asleep while the apps
+        // worked, and waking cost Live its period, a click every few seconds; with
+        // one core kept busy there was none (laptop test of 1.2.0, 2026-12-22).
+        // The router looks at their "done" meanwhile and gives way to anything
+        // else ready to run on its processor.
+        if (nWait && spin) {
+            LARGE_INTEGER t;
+            QueryPerformanceCounter(&t);
+            const int64_t end = t.QuadPart + budgetTicks;
+            while (nWait) {
+                for (int i = 0; i < nWait;) {
+                    if (Slot(waitSlot[i]).doneCycle.load(std::memory_order_acquire) == c) {
+                        wait[i] = wait[nWait - 1];
+                        waitSlot[i] = waitSlot[nWait - 1];
+                        --nWait;
+                    } else {
+                        ++i;
+                    }
+                }
+                if (!nWait) break;
+                QueryPerformanceCounter(&t);
+                if (t.QuadPart >= end) break;
+                if (!SwitchToThread())
+                    for (int k = 0; k < 32; ++k) _mm_pause();
+            }
+            if (nWait && GetTickCount64() - g_openedAt.load(std::memory_order_relaxed) > 3000)
+                for (int i = 0; i < nWait; ++i) Slot(waitSlot[i]).lateCount.fetch_add(1);
+            nWait = 0;
+        }
         if (nWait) {
             LARGE_INTEGER due;
             due.QuadPart = budget100ns;
@@ -825,8 +869,16 @@ RunEnd RunDevice(Device& dev, EarlyAsks& early) {
     LARGE_INTEGER qf;
     QueryPerformanceFrequency(&qf);
     const double periodSec = static_cast<double>(cy.frames) / dev.Rate();
-    // The apps get 80 % of a period, minus what the router itself needs.
-    cy.budget100ns = -static_cast<LONGLONG>(periodSec * 0.80 * 1e7);
+    // The apps get 90 % of a period, the router the rest (its own work is well
+    // under 1 ms). It was 80 %: Live clicked when a cycle took a little longer
+    // (laptop test of 1.2.0, 2026-12-22; native ASIO gives an app nearly all).
+    cy.budget100ns = -static_cast<LONGLONG>(periodSec * 0.90 * 1e7);
+    cy.budgetTicks = static_cast<int64_t>(periodSec * 0.90 * qf.QuadPart);
+    {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        cy.spin = si.dwNumberOfProcessors >= 4;
+    }
     cy.lateTicks = static_cast<int64_t>(periodSec * 1.5 * qf.QuadPart);
     g_periodTicks.store(static_cast<int64_t>(periodSec * qf.QuadPart));
     cy.c = g_hdr->cycle.load();
@@ -1120,6 +1172,7 @@ void ClockThread() {
     HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
     if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
     else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    ar::FullSpeedThread();
     _mm_setcsr(_mm_getcsr() | 0x8040);  // denormals as 0 (FTZ, DAZ): see NoDenormals
 
     // Apps that restart to come through the router are told the device's rate
@@ -1298,6 +1351,7 @@ void HousekeepingThread() {
     uint64_t lastGlitch = g_hdr->deviceGlitches.load(), pendingGlitch = 0;
     uint64_t lastLate[kMaxClients] = {}, pendingLate[kMaxClients] = {};
     uint32_t latePid[kMaxClients] = {};
+    uint32_t askedSaid[kMaxClients] = {}, askedPid[kMaxClients] = {};  // the asked rate the log told, for whom
     ULONGLONG lastReport = 0, lastFileLook = GetTickCount64();
     while (!g_quit.load()) {
         const ULONGLONG wall = GetTickCount64();
@@ -1326,6 +1380,43 @@ void HousekeepingThread() {
                 }
                 if (late >= lastLate[s] && settled) pendingLate[s] += late - lastLate[s];
                 lastLate[s] = late;
+            }
+            // A rate asked for at closing: said once the app has not come onto the
+            // cables within the wait; an app that plays takes back what it asked
+            // (rates.h AskStep; the window's line goes too).
+            {
+                std::set<std::string> playing;
+                for (int s = 0; s < kMaxClients; ++s) {
+                    ClientSlot& sl = Slot(s);
+                    if (sl.state.load() == kSlotRunning) playing.insert(WideToUtf8(sl.app));
+                }
+                std::vector<ar::AskWait> tell;
+                {
+                    std::lock_guard<std::mutex> lock(g_askMutex);
+                    ar::AskStep(g_askWaiting, playing, wall, tell);
+                    if (!tell.empty()) g_lastAsk = {tell.back().app, tell.back().rate, wall};
+                    if (g_lastAsk.at && playing.count(g_lastAsk.app)) g_lastAsk = {};
+                }
+                const uint32_t now = g_hdr->sampleRate.load();
+                for (const ar::AskWait& w : tell)
+                    if (now && w.rate != now)
+                        Warn("%s %s", AskedRateLine(w.app, w.rate, now).c_str(), AskedRateHelp(w.app, w.rate, now).c_str());
+            }
+            // An app that asked for a rate it did not get: told in the log once.
+            for (int s = 0; s < kMaxClients; ++s) {
+                ClientSlot& sl = Slot(s);
+                const uint32_t pid = sl.state.load() == kSlotFree ? 0 : sl.pid.load();
+                const uint32_t rate = g_hdr->sampleRate.load();
+                uint32_t asked = pid ? sl.askedRate.load() : 0;
+                if (asked == rate) asked = 0;
+                if (pid != askedPid[s] || asked != askedSaid[s]) {
+                    if (asked && rate) {
+                        const std::string app = WideToUtf8(sl.app);
+                        Warn("%s %s", AskedRateLine(app, asked, rate).c_str(), AskedRateHelp(app, asked, rate).c_str());
+                    }
+                    askedPid[s] = pid;
+                    askedSaid[s] = asked;
+                }
             }
             bool any = pendingGlitch > 0;
             for (uint64_t p : pendingLate) any = any || p > 0;
@@ -1501,7 +1592,12 @@ void SoundThread() {
                 std::lock_guard<std::mutex> lock(g_soundsMutex);
                 exe = sb.exe;
             }
-            const uint32_t pid = !exe.empty() && streaming && rate && frames ? TopProcessOf(exe) : 0;
+            uint32_t keep = 0;
+            {
+                std::lock_guard<std::mutex> lock(sb.mu);
+                if (sb.cap) keep = sb.cap->Pid();
+            }
+            const uint32_t pid = !exe.empty() && streaming && rate && frames ? TopProcessOf(exe, keep) : 0;
             bool same;
             {
                 std::lock_guard<std::mutex> lock(sb.mu);
@@ -1633,7 +1729,18 @@ std::string Status() {
         if (st == kSlotFree) continue;
         o << "app slot=" << s << " name=\"" << WideToUtf8(sl.app) << "\" pid=" << sl.pid.load()
           << " state=" << (st == kSlotRunning ? "running" : "open") << " late=" << sl.lateCount.load()
-          << " cycles=" << sl.cyclesDone.load() << " inmask=" << sl.activeIn.load() << " outmask=" << sl.activeOut.load() << "\n";
+          << " cycles=" << sl.cyclesDone.load() << " inmask=" << sl.activeIn.load() << " outmask=" << sl.activeOut.load();
+        // A rate it asked for and did not get (protocol.h askedRate): the window says so.
+        const uint32_t asked = sl.askedRate.load();
+        if (asked && asked != g_hdr->sampleRate.load()) o << " asked=" << asked;
+        o << "\n";
+    }
+    // An app that asked for another rate and closed (said for 10 minutes).
+    {
+        std::lock_guard<std::mutex> lock(g_askMutex);
+        const ULONGLONG ago = g_lastAsk.at ? (GetTickCount64() - g_lastAsk.at) / 1000 : 0;
+        if (g_lastAsk.at && ago < 600 && g_lastAsk.rate != g_hdr->sampleRate.load())
+            o << "ask app=\"" << g_lastAsk.app << "\" rate=" << g_lastAsk.rate << " secs=" << ago << "\n";
     }
     // Apps on the "straight to the device" list (while they let go of it, or
     // when one did not).
@@ -1769,6 +1876,18 @@ std::string Handle(const std::string& request) {
         return "error use: device wasapi | device asio <driver name>\n";
     }
     if (cmd == "log") return LogSince(std::strtoull(arg.c_str(), nullptr, 10));
+    if (cmd == "asked") {
+        uint32_t rate = 0;
+        std::string app;
+        if (!ParseAsked(arg, rate, app)) return "error use: asked <rate> <app>\n";
+        const uint32_t now = g_hdr->sampleRate.load();
+        if (rate == now) return "ok\n";
+        // Said only when the app has not come onto the cables within a few
+        // seconds (HousekeepingThread): one trying rate after rate plays a moment later.
+        std::lock_guard<std::mutex> lock(g_askMutex);
+        ar::AskAdd(g_askWaiting, app, rate, GetTickCount64());
+        return "ok\n";
+    }
     if (cmd == "update") return updater::Command(arg);
     if (cmd == "rates") {
         // The rates an app alone on the router may ask for: "rates any" or a list.

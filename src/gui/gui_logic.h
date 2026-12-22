@@ -208,11 +208,12 @@ inline ar::PortSpec SideOf(const Node& b, bool send) {
 // What the router tells a side by: routes know apps by name (in any case),
 // so two copies of one program are one side to them; an app's own sound is
 // another side than an app on the driver with the same name.
-inline std::string SideKey(const Node& b, bool send) {
-    const ar::PortSpec p = SideOf(b, send);
+inline std::string PortKey(const ar::PortSpec& p) {
     const std::string app = p.device ? std::string("dev") : (p.sound ? "sound:" : "") + Lower(p.app);
     return app + (p.output ? "/out" : "/in");
 }
+
+inline std::string SideKey(const Node& b, bool send) { return PortKey(SideOf(b, send)); }
 
 // Channel pairs (send, receive; 0-based) joined into runs a route can hold:
 // one to one (1-4 -> 3-6), one fanned out (1 -> 1-4) or summed (1-4 -> 1).
@@ -438,6 +439,11 @@ inline std::string ConnectMessage(size_t made, size_t asked, bool shared) {
     return m;
 }
 
+// How a level is set, said in its tooltip (owner, 2026-12-22: in the new look the
+// number has a box of its own beside the slider; before, a click on the slider
+// opened one, and the slider jumped first).
+inline constexpr const char* kLevelHow = "Drag the slider (double-click it for 0 dB), or type a number in the box beside it.";
+
 // The level slider's tooltip: a route with a '*' is the level for every app
 // it matches, now and later (it said "the level of this cable").
 inline std::string LevelTip(const ar::Route& r, int cables) {
@@ -445,7 +451,7 @@ inline std::string LevelTip(const ar::Route& r, int cables) {
     if (IsWild(r)) t = "The level of this route, for every app it matches (also apps that open later):\n" + r.text();
     else if (cables > 1) t = "The level of this cable's route; it sets all " + std::to_string(cables) + " cables of the route.";
     else t = "The level of this cable.";
-    return t + "\nCtrl+click to type a number.";
+    return t + "\n" + kLevelHow;
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +459,7 @@ inline std::string LevelTip(const ar::Route& r, int cables) {
 
 // Where app boxes never moved by hand go: a grid that wraps after `columns`,
 // from column `firstColumn` on, each row as tall as its tallest box. They all
-// went in one row, and with many apps Center could not fit them (1.0.0 bug
+// went in one row, and with many apps Fit to window could not fit them (1.0.0 bug
 // round, 2026-12-13). Up to `columns` apps it is the one row of before.
 struct GridSpot {
     float x = 0.0f, y = 0.0f;
@@ -479,13 +485,243 @@ inline std::vector<GridSpot> AppGrid(const std::vector<float>& heights, int firs
 // The columns the apps take (the device's outputs go in the next one).
 inline int GridColumnsUsed(size_t apps, int columns) { return static_cast<int>(std::min<size_t>(apps, static_cast<size_t>(columns))); }
 
-// The view's zoom: the wheel and Zoom In/Out stay within these. Center may go
+// A box's place and size on the canvas.
+struct Area {
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+};
+
+inline bool Overlap(const Area& a, const Area& b) {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+// The name a box shows for an app: the driver knows apps by their program's file
+// name, which for some is not the name people know (laptop test of 1.1.0,
+// 2026-12-22: "FL64", "reaper", "BitwigAudioEngine-X64-AVX2", Bitwig's sound
+// running in a program of its own). Cables and the Log keep the file name.
+inline std::string ShownAppName(const std::string& app) {
+    const std::string l = Lower(app);
+    struct Known {
+        const char* file;
+        bool prefix;
+        const char* shown;
+    };
+    static const Known known[] = {
+        {"fl64", false, "FL Studio"},           {"fl", false, "FL Studio"},
+        {"bitwigaudioengine", true, "Bitwig Studio"}, {"reaper", false, "REAPER"},
+        {"virtualdj", false, "VirtualDJ"},     {"mixxx", false, "Mixxx"},
+        {"obs64", false, "OBS Studio"},        {"cubase", true, "Cubase"},
+        {"studio one", false, "Studio One"},   {"rekordbox", false, "rekordbox"},
+        {"serato dj pro", false, "Serato DJ Pro"},
+    };
+    for (const Known& k : known)
+        if (k.prefix ? l.rfind(k.file, 0) == 0 : l == k.file) return k.shown;
+    return app;
+}
+
+// Where a box not placed by hand goes: its own spot, or else straight below
+// whatever box already lies there (also one moved by hand). A new app's box
+// went to the spot a moved "Device out" had kept, and was drawn under it:
+// the user saw only its cables looping back (GitHub issue #1, 2026-12-21).
+inline GridSpot Unblocked(GridSpot want, float w, float h, const std::vector<Area>& taken, float gapY) {
+    for (int guard = 0; guard < 1000; ++guard) {
+        const Area me{want.x, want.y, w, h};
+        const Area* hit = nullptr;
+        for (const Area& t : taken)
+            if (Overlap(me, t) && (!hit || t.y + t.h > hit->y + hit->h)) hit = &t;
+        if (!hit) break;
+        want.y = hit->y + hit->h + gapY;
+    }
+    return want;
+}
+
+// Where the boxes go (owner, 2026-12-21): "Device in" always at the left
+// side, "Device out" always at the right side, both half way down (owner,
+// 2026-12-22; they were at the top), the apps
+// in between one after another, and no box on another. A box moved by hand
+// keeps its place; every other one is put round it: the devices to the side of
+// everything (never pushed down), the others down below what is in their way.
+struct LayoutBox {
+    enum Kind { App, DevIn, DevOut, Sound };
+    Area a;              // its place as the grid gives it (or as moved by hand)
+    bool moved = false;  // moved by hand
+    Kind kind = App;
+};
+
+// view: the part of the canvas the window shows (w 0: not known). Then the two
+// device boxes keep to its left and right sides, `margin` in, half way down
+// (owner, 2026-12-22: alone, Device out stood at the left of the window; then:
+// both in the middle of their side, until dragged).
+// The apps not moved by hand then go in rows between the two, as many to a row
+// as fit (at most maxColumns), so Device out stays in sight (a narrow window had
+// pushed it out to the right).
+inline void PlaceBoxes(std::vector<LayoutBox>& boxes, float gapX, float gapY, Area view = {}, float margin = 0.0f,
+                       int maxColumns = 6) {
+    const bool docked = view.w > 0.0f;
+    if (docked) {
+        std::vector<LayoutBox*> apps;
+        const float top = view.y + margin;  // (level with the two device boxes)
+        float outW = 0.0f, colW = 0.0f;
+        for (LayoutBox& b : boxes) {
+            if (b.kind == LayoutBox::DevOut) outW = b.a.w;
+            if (b.kind != LayoutBox::App || b.moved) continue;
+            apps.push_back(&b);
+            colW = std::max(colW, b.a.w + gapX);
+        }
+        if (!apps.empty()) {
+            const float left = view.x + margin + colW;  // (the first column is Device in's)
+            const float right = view.x + view.w - margin - outW;
+            const int fit = static_cast<int>((right - left) / colW);
+            std::vector<float> heights;
+            for (const LayoutBox* b : apps) heights.push_back(b->a.h);
+            const std::vector<GridSpot> grid = AppGrid(heights, 0, std::clamp(fit, 1, std::max(1, maxColumns)), colW, top, gapY);
+            for (size_t i = 0; i < apps.size(); ++i) {
+                apps[i]->a.x = left + grid[i].x;
+                apps[i]->a.y = grid[i].y;
+            }
+        }
+    }
+    // Device in: at the left side, and left of every box moved by hand.
+    LayoutBox* in = nullptr;
+    for (LayoutBox& b : boxes)
+        if (b.kind == LayoutBox::DevIn && !b.moved) in = &b;
+    if (in) {
+        const float x0 = in->a.x, y0 = in->a.y;
+        if (docked) {
+            // Half way down, with the apps' own sounds under it (as one column).
+            float bottom = y0 + in->a.h;
+            for (const LayoutBox& b : boxes)
+                if (b.kind == LayoutBox::Sound && !b.moved) bottom = std::max(bottom, b.a.y + b.a.h);
+            in->a.x = view.x + margin;
+            in->a.y = view.y + std::max(margin, (view.h - (bottom - y0)) * 0.5f);
+        }
+        for (const LayoutBox& b : boxes)
+            if (b.moved) in->a.x = std::min(in->a.x, b.a.x - in->a.w - gapX);
+        for (LayoutBox& b : boxes)  // an app's own sound: under it, moved with it
+            if (b.kind == LayoutBox::Sound && !b.moved) {
+                b.a.x = in->a.x;
+                b.a.y += in->a.y - y0;
+            }
+        (void)x0;
+    }
+    std::vector<Area> taken;
+    for (const LayoutBox& b : boxes)
+        if (b.moved || &b == in) taken.push_back(b.a);
+    for (LayoutBox& b : boxes) {
+        if (b.moved || &b == in || b.kind == LayoutBox::DevOut) continue;
+        const GridSpot at = Unblocked({b.a.x, b.a.y}, b.a.w, b.a.h, taken, gapY);
+        b.a.x = at.x;
+        b.a.y = at.y;
+        taken.push_back(b.a);
+    }
+    // Device out: at the right side, and right of every other box.
+    for (LayoutBox& o : boxes) {
+        if (o.kind != LayoutBox::DevOut || o.moved) continue;
+        if (docked) {
+            o.a.x = view.x + view.w - o.a.w - margin;
+            o.a.y = view.y + std::max(margin, (view.h - o.a.h) * 0.5f);
+        }
+        for (const LayoutBox& b : boxes)
+            if (&b != &o) o.a.x = std::max(o.a.x, b.a.x + b.a.w + gapX);
+    }
+}
+
+// The view's zoom: the wheel and Zoom In/Out stay within these. Fit to window may go
 // as low as what fits every box (it stopped at 0.3 and could not fit many
 // apps), never above 1.5 (1.0.0 bug round, 2026-12-13).
 constexpr float kZoomMin = 0.1f, kZoomMax = 2.5f, kFitZoomMax = 1.5f;
 
+// The zoom the window starts at (owner, 2026-12-22: boxes far apart left the
+// window at a zoom where nothing could be read; 1.05 is the zoom the owner chose
+// as clear): never smaller on opening, a bigger one kept.
+constexpr float kStartZoom = 1.05f;
+inline float StartZoom(float saved) { return std::clamp(std::max(saved, kStartZoom), kZoomMin, kZoomMax); }
+
 inline float FitZoom(float canvasW, float canvasH, float worldW, float worldH, float dpi) {
     return std::clamp(std::min(canvasW / (worldW * dpi), canvasH / (worldH * dpi)), kZoomMin, kFitZoomMax);
+}
+
+// Fit to window (laptop test of 1.2.0, 2026-12-22): it fitted every box where it stood,
+// the device boxes too, which keep to the window's sides, so it never zoomed in
+// (five apps in a big window: every box tiny, half the window empty). Now: the
+// largest zoom (at most kFitZoomMax) at which every box is in the window, laid
+// out as the window lays them out (PlaceBoxes); the view's top left in x, y.
+// Boxes placed by hand stay where they are: the view starts left of and above
+// them, with room for Device in's column.
+struct Fit {
+    float zoom = 1.0f, x = 0.0f, y = 0.0f;
+};
+
+inline Fit FitView(const std::vector<LayoutBox>& boxes, float canvasW, float canvasH, float dpi, float gapX, float gapY,
+                   float marginPx) {
+    bool moved = false;
+    float mx = 0.0f, my = 0.0f, colW = 0.0f;
+    for (const LayoutBox& b : boxes) {
+        colW = std::max(colW, b.a.w + gapX);
+        if (!b.moved) continue;
+        mx = moved ? std::min(mx, b.a.x) : b.a.x;
+        my = moved ? std::min(my, b.a.y) : b.a.y;
+        moved = true;
+    }
+    Fit f;
+    for (float z = kFitZoomMax;; z = std::max(kZoomMin, z / 1.06f)) {
+        const float s = z * dpi, m = marginPx / s;
+        Area view{0.0f, 0.0f, canvasW / s, canvasH / s};
+        if (moved) {
+            view.x = mx - m - colW;
+            view.y = my - m;
+        }
+        std::vector<LayoutBox> lay = boxes;
+        PlaceBoxes(lay, gapX, gapY, view, m);
+        bool fits = true;
+        for (const LayoutBox& b : lay)
+            fits = fits && b.a.x >= view.x - 0.5f && b.a.y >= view.y - 0.5f && b.a.x + b.a.w <= view.x + view.w + 0.5f &&
+                   b.a.y + b.a.h <= view.y + view.h + 0.5f;
+        f = {z, view.x, view.y};
+        if (fits || z <= kZoomMin) return f;
+    }
+}
+
+// The empty part of the cables' area (owner, 2026-12-22: a hand, to grab and
+// move the whole view; it drew a box before). A left press there: the hand
+// (a drag moves the view, a click alone clears the choice); with Ctrl a box
+// that chooses the ports in it (Ctrl+Shift: added to the ones chosen). Turned
+// off, nothing is chosen: the hand only.
+enum class EmptyPress { Hand, Box, BoxAdd };
+inline EmptyPress OnEmptyPress(bool ctrl, bool shift, bool off) {
+    if (ctrl && !off) return shift ? EmptyPress::BoxAdd : EmptyPress::Box;
+    return EmptyPress::Hand;
+}
+// The cursor there: 2 the closed hand while the view moves, 1 the open hand
+// over the empty space (not with Ctrl, which draws a box), 0 as usual.
+inline int HandCursor(bool viewMoving, bool overEmpty, bool ctrl) {
+    if (viewMoving) return 2;
+    return overEmpty && !ctrl ? 1 : 0;
+}
+
+// Center (owner, 2026-12-22: Center and Fit to window, both): the boxes in the
+// middle of the window at the zoom they have; the view's top left. The boxes
+// never moved by hand keep to the view by themselves (PlaceBoxes), so the
+// middle of the boxes moved by hand goes to the middle of the window; with
+// none, the view stays where it is.
+struct ViewAt {
+    float x = 0.0f, y = 0.0f;
+};
+
+inline ViewAt CenterView(const std::vector<LayoutBox>& boxes, float canvasW, float canvasH, float zoom, float dpi,
+                         ViewAt now) {
+    float l = 0.0f, t = 0.0f, r = 0.0f, b = 0.0f;
+    bool any = false;
+    for (const LayoutBox& x : boxes) {
+        if (!x.moved) continue;
+        l = any ? std::min(l, x.a.x) : x.a.x;
+        t = any ? std::min(t, x.a.y) : x.a.y;
+        r = any ? std::max(r, x.a.x + x.a.w) : x.a.x + x.a.w;
+        b = any ? std::max(b, x.a.y + x.a.h) : x.a.y + x.a.h;
+        any = true;
+    }
+    const float s = zoom * dpi;
+    if (!any || s <= 0.0f) return now;
+    return {(l + r) * 0.5f - canvasW / s * 0.5f, (t + b) * 0.5f - canvasH / s * 0.5f};
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +851,35 @@ constexpr float kLevelMin = -60.0f, kLevelMax = 12.0f;
 
 inline float LevelToSend(float db) { return std::clamp(std::round(db * 10.0f) / 10.0f, kLevelMin, kLevelMax); }
 
+// The slider follows how far the mouse moved since it was pressed, not where the
+// mouse is: pressing it never makes it jump (owner, 2026-12-22). width: its
+// length on screen.
+inline float LevelFromDrag(float from, float dx, float width) {
+    if (width <= 0.0f) return from;
+    return std::clamp(from + dx / width * (kLevelMax - kLevelMin), kLevelMin, kLevelMax);
+}
+
+// Where the slider's knob stands: 0 at the left end, 1 at the right.
+inline float LevelShare(float db) { return (std::clamp(db, kLevelMin, kLevelMax) - kLevelMin) / (kLevelMax - kLevelMin); }
+
+// A number typed into a level's box: "-6", "-6 dB", "+3.5db", "-6,5"; false when
+// it is not one. Kept within the slider.
+inline bool ParseLevel(const std::string& text, float& db) {
+    std::string s;
+    for (char c : text) s += c == ',' ? '.' : c;
+    const char* p = s.c_str();
+    while (*p == ' ') ++p;
+    char* end = nullptr;
+    const float v = std::strtof(p, &end);
+    if (end == p || !std::isfinite(v)) return false;
+    std::string rest;
+    for (const char* q = end; *q; ++q)
+        if (*q != ' ') rest += static_cast<char>(std::tolower(static_cast<unsigned char>(*q)));
+    if (!rest.empty() && rest != "db") return false;
+    db = std::clamp(v, kLevelMin, kLevelMax);
+    return true;
+}
+
 // The router's words on one line, without "error" in front.
 inline std::string Refusal(std::string r) {
     while (!r.empty() && (r.back() == '\n' || r.back() == '\r')) r.pop_back();
@@ -671,6 +936,16 @@ struct MessageLine {
     bool empty() const { return text.empty(); }
     const char* c_str() const { return text.c_str(); }
 };
+
+// "N cables chosen..." said for a right-drag: once those cables are gone (their
+// app closed) it is not true any more, and goes (laptop test of 1.1.0, 2026-12-22).
+inline bool ChosenCablesSaid(const MessageLine& m) {
+    const size_t sp = m.text.find(' ');
+    if (sp == std::string::npos || sp == 0) return false;
+    for (size_t i = 0; i < sp; ++i)
+        if (m.text[i] < '0' || m.text[i] > '9') return false;
+    return m.text.compare(sp, 15, " cables chosen.") == 0;
+}
 
 // Whether the message was said after `seenSeq` (the number when the choice
 // was made).
@@ -1014,6 +1289,112 @@ inline std::string FramesText(int frames, int rate) {
     if (rate > 0) std::snprintf(t, sizeof t, "%d frames (%.1f ms)", frames, 1000.0 * frames / rate);
     else std::snprintf(t, sizeof t, "%d frames", frames);
     return t;
+}
+
+
+// ---------------------------------------------------------------------------
+// Cable links (owner, 2026-12-20): several chosen cables get one more level of
+// their own, a link level, added to each cable's own level, as a mixer's group
+// fader does. Each linked cable gets a route of its own, so its own level can
+// still be set alone (L and R one by one). Unlink keeps the sound as it is:
+// the link's level stays in each cable's level.
+
+struct Link {
+    float gainDb = 0.0f;               // the link's level, added to each member's own
+    std::vector<std::string> members;  // CableKey of each linked cable
+};
+
+// A cable as the router tells it apart: its two sides and channels
+// ("virtualdj/out:1>dev/out:1"), the same for every copy of a program.
+template <class B>
+std::string CableKey(const std::vector<B>& boxes, const Cable& c) {
+    const B* sb = FindBox(boxes, c.from.box);
+    const B* db = FindBox(boxes, c.to.box);
+    if (!sb || !db) return std::string();
+    return SideKey(*sb, true) + ":" + std::to_string(c.from.ch + 1) + ">" + SideKey(*db, false) + ":" + std::to_string(c.to.ch + 1);
+}
+
+inline int LinkOf(const std::vector<Link>& links, const std::string& key) {
+    for (size_t i = 0; i < links.size(); ++i)
+        if (std::find(links[i].members.begin(), links[i].members.end(), key) != links[i].members.end()) return static_cast<int>(i);
+    return -1;
+}
+
+// The links as comment lines (the router skips them): kept with the routes in
+// undo steps and presets, so taking back a change takes back its link too.
+inline std::string LinksText(const std::vector<Link>& links) {
+    std::string out;
+    for (const Link& l : links) {
+        char g[32];
+        std::snprintf(g, sizeof g, "%g", l.gainDb);
+        out += "# link\t";
+        out += g;
+        for (const std::string& m : l.members) out += "\t" + m;
+        out += "\n";
+    }
+    return out;
+}
+
+inline std::vector<Link> ParseLinks(const std::string& text) {
+    std::vector<Link> out;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("# link\t", 0) != 0) continue;
+        std::vector<std::string> v;
+        std::istringstream parts(line.substr(7));
+        std::string part;
+        while (std::getline(parts, part, '\t'))
+            if (!part.empty()) v.push_back(part);
+        if (v.size() < 3) continue;  // a level and two cables at least
+        Link l;
+        l.gainDb = std::clamp(std::strtof(v[0].c_str(), nullptr), kLevelMin, kLevelMax);
+        l.members.assign(v.begin() + 1, v.end());
+        out.push_back(l);
+    }
+    return out;
+}
+
+// The routes with each given cable on a route of its own at the given level
+// (the other channels of a route it shared keep theirs).
+template <class B>
+std::vector<ar::Route> WithOwnLevels(const std::vector<B>& boxes, const std::vector<ar::Route>& routes, const std::vector<Cable>& cables,
+                                     const std::vector<float>& gains) {
+    std::vector<ar::Route> out = WithoutCables(boxes, routes, cables).routes;
+    for (size_t i = 0; i < cables.size() && i < gains.size(); ++i)
+        for (const ar::Route& r : RoutesFor(boxes, std::vector<PortPair>{{cables[i].from, cables[i].to}}, LevelToSend(gains[i])))
+            out.push_back(r);
+    return out;
+}
+
+// Takes cables out of the links (disconnected): a link left with fewer than
+// two cables ends.
+inline std::vector<Link> WithoutMembers(std::vector<Link> links, const std::vector<std::string>& keys) {
+    for (Link& l : links)
+        l.members.erase(std::remove_if(l.members.begin(), l.members.end(),
+                                       [&](const std::string& m) { return std::find(keys.begin(), keys.end(), m) != keys.end(); }),
+                        l.members.end());
+    links.erase(std::remove_if(links.begin(), links.end(), [](const Link& l) { return l.members.size() < 2; }), links.end());
+    return links;
+}
+
+// A one-channel route's cable name (as CableKey): linked cables have routes of
+// their own, also while their app is closed and no cable is drawn.
+inline std::string RouteKey(const ar::Route& r) {
+    if (r.src.count() != 1 || r.dst.count() != 1) return std::string();
+    return PortKey(r.src) + ":" + std::to_string(r.src.first) + ">" + PortKey(r.dst) + ":" + std::to_string(r.dst.first);
+}
+
+// A link's level moved from `oldDb` to `newDb`: every route of it (open apps or
+// not) plays at its own level plus the new link level.
+inline std::vector<ar::Route> WithLinkLevel(std::vector<ar::Route> routes, const Link& l, float oldDb, float newDb) {
+    for (ar::Route& r : routes) {
+        const std::string k = RouteKey(r);
+        if (!k.empty() && std::find(l.members.begin(), l.members.end(), k) != l.members.end())
+            r.gainDb = LevelToSend(r.gainDb - oldDb + newDb);
+    }
+    return routes;
 }
 
 }  // namespace ar::gui
