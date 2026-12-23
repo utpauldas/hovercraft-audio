@@ -18,7 +18,8 @@
 // <state>\device.txt and used at the next start unless --device is given.
 // The sample rate and buffer chosen in the window's Settings ("config rate=
 // frames=", 0: the device's own) are kept in device.txt too (owner,
-// 2026-12-13); --rate is for the test clock only.
+// 2026-12-13); --rate is for the test clock only (--device null: dev builds,
+// the tests; the release refuses it).
 // --tray shows an icon by the clock (open the window, choose the device,
 // start with Windows, quit). --autostart is how Windows starts it at sign-in:
 // then it quits at once if "Start with Windows" was turned off.
@@ -107,6 +108,13 @@ uint64_t g_logSeq = 0;
 // round, 2026-12-13). (g_logMutex)
 std::wstring g_logPath;
 uint64_t g_logBytes = 0, g_logMoveAt = kLogMostBytes;
+// router.log could not be opened or written (at the start, after it was moved
+// to router.log.old, a full disk): tried again every 5 s, not at every line,
+// and the file then says how many lines it did not get. Before, nothing more
+// was written for the rest of the run, and nothing said so (audit of 1.2.0,
+// RTR-7). (g_logMutex)
+ULONGLONG g_logRetryAt = 0;
+uint64_t g_logMissed = 0;
 
 void LogV(int level, const char* fmt, va_list ap) {
     std::lock_guard<std::mutex> lock(g_logMutex);
@@ -114,28 +122,53 @@ void LogV(int level, const char* fmt, va_list ap) {
     std::vsnprintf(msg, sizeof msg, fmt, ap);
     SYSTEMTIME t;
     GetLocalTime(&t);
-    char line[1100];
-    std::snprintf(line, sizeof line, "%02d:%02d:%02d.%03d %s%s", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
-                  level == kError ? "PROBLEM: " : level == kWarn ? "WARNING: " : "", msg);
-    std::fputs(line, stdout);
+    // The window and the pipe get the time, the file the date too (router_logic.h).
+    const LogText line = LogLineText(t, level, msg);
+    std::fputs(line.shown.c_str(), stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
+    auto keep = [](int lvl, const std::string& shown) {
+        g_logLines.push_back({++g_logSeq, lvl, shown});
+        while (g_logLines.size() > 500) g_logLines.pop_front();
+    };
+    keep(level, line.shown);
+    auto lost = [&](const char* why) {  // the file is given up for now; said once, in the window's Log
+        if (g_log) std::fclose(g_log);
+        g_log = nullptr;
+        g_logRetryAt = GetTickCount64() + 5000;
+        const std::string say = std::string("router.log ") + why + ": until it can be, new lines are only here, in the Log tab";
+        keep(kWarn, LogLineText(t, kWarn, say.c_str()).shown);
+    };
+    if (!g_log && !g_logPath.empty() && GetTickCount64() >= g_logRetryAt) {
+        g_log = _wfopen(g_logPath.c_str(), L"a");
+        if (g_log) {
+            const std::string say = "router.log could not be written for a while: " + std::to_string(g_logMissed) +
+                                    " line" + (g_logMissed == 1 ? "" : "s") + " before this one did not get here";
+            std::fputs((LogLineText(t, kWarn, say.c_str()).filed + "\n").c_str(), g_log);
+            g_logBytes = FileBytes(g_logPath);
+            g_logMissed = 0;
+        } else {
+            g_logRetryAt = GetTickCount64() + 5000;
+        }
+    }
     if (g_log) {
-        std::fputs(line, g_log);
-        std::fputc('\n', g_log);
-        std::fflush(g_log);
-        g_logBytes += std::strlen(line) + 1;
-        if (g_logBytes > g_logMoveAt) {
+        const bool wrote = std::fputs(line.filed.c_str(), g_log) >= 0 && std::fputc('\n', g_log) != EOF && std::fflush(g_log) == 0;
+        g_logBytes += line.filed.size() + 1;
+        if (!wrote) {
+            ++g_logMissed;
+            lost("could not be written (disk full?)");
+        } else if (g_logBytes > g_logMoveAt) {
             std::fclose(g_log);
             const bool moved = RotateLogIfBig(g_logPath);
             g_log = _wfopen(g_logPath.c_str(), L"a");
             g_logBytes = FileBytes(g_logPath);
             // Not moved (someone holds it): tried again a little later, not at every line.
             g_logMoveAt = moved ? kLogMostBytes : g_logBytes + 64 * 1024;
+            if (!g_log) lost("could not be opened again after its older part went to router.log.old");
         }
+    } else if (!g_logPath.empty()) {
+        ++g_logMissed;
     }
-    g_logLines.push_back({++g_logSeq, level, line});
-    while (g_logLines.size() > 500) g_logLines.pop_front();
 }
 
 void Log(const char* fmt, ...) {
@@ -197,6 +230,26 @@ HANDLE g_done[kMaxClients] = {};
 std::atomic<Plan*> g_plan{nullptr};
 std::atomic<bool> g_quit{false};
 std::atomic<bool> g_restart{false};  // "quit restart": a new router comes right after (an update)
+// Why it stops, for the log (the first reason given counts), and "stopping"
+// said once. A run's last lines did not tell a Quit from the window turning it
+// off, and Windows shutting down left none at all, like a crash (audit of
+// 1.2.0, RTR-7 / DOC-5).
+std::atomic<const char*> g_quitWhy{nullptr};
+std::atomic<bool> g_stoppingSaid{false};
+
+void QuitBecause(const char* why) {
+    const char* none = nullptr;
+    g_quitWhy.compare_exchange_strong(none, why);
+    g_quit.store(true);
+}
+
+void SayStopping() {
+    if (g_stoppingSaid.exchange(true)) return;
+    const char* why = g_quitWhy.load();
+    if (g_restart.load()) Log("stopping for a restart: the apps on it wait up to 15 s for the new router");
+    else if (why) Log("stopping: %s", why);
+    else Log("stopping");
+}
 std::atomic<bool> g_rebuild{true};
 std::atomic<bool> g_reopen{false};
 std::atomic<bool> g_deviceArrived{false};  // something was plugged in (the tray window hears it)
@@ -294,13 +347,11 @@ void SaveDevice() {
                     "\nloopback=" + (g_opt.cfg.loopback ? "1" : "0") +
                     "\nexclusive=" + (g_opt.cfg.exclusive ? "1" : "0") + "\n";
     }
-    const std::wstring tmp = DeviceFile() + L".new";
-    {
-        std::ofstream f(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-        f << text;
-        if (!f) return;
-    }
-    MoveFileExW(tmp.c_str(), DeviceFile().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    // (Checked, and on the disk before it takes the old file's place: audit of 1.2.0, RTR-8.)
+    if (!WriteStateFile(DeviceFile(), text))
+        Problem("cannot write device.txt (error %lu): the device, rate and buffer chosen now are kept only until "
+                "Hovercraft Audio ends",
+                GetLastError());
 }
 
 // A note in %TEMP%\HovercraftAudio-start.txt, for when the state folder itself
@@ -412,15 +463,24 @@ bool SetAutostart(bool on) {
 }
 
 // Choose the device under the router: "wasapi", "null", or "asio" with a driver name.
-void ChooseDevice(const std::string& kind, const std::wstring& asioName) {
+// where: who chose it, for the log: a choice left no line, so it read like the
+// router leaving the interface by itself (audit of 1.2.0, DOC-4).
+constexpr const char* kByPipe = "in the window or by a command";
+constexpr const char* kByTray = "in the menu of the icon by the clock";
+void ChooseDevice(const std::string& kind, const std::wstring& asioName, const char* where) {
+    std::string wasKind;
+    std::wstring wasAsio;
     {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
+        wasKind = g_opt.device;
+        wasAsio = g_opt.cfg.asioName;
         g_opt.device = kind;
         g_opt.cfg.asioName = asioName;
         // A new device runs at its own buffer until someone asks otherwise
         // (and always at its own rate).
         g_opt.cfg.forceFrames = false;
     }
+    Log("%s", DeviceChosenLine(where, kind, Narrow(asioName), wasKind, Narrow(wasAsio)).c_str());
     SaveDevice();
     g_reopen.store(true);
 }
@@ -452,17 +512,10 @@ void SaveRoutes() {
     }
     // Written beside it and moved over it, as device.txt: a crash or power cut
     // while writing no longer leaves an empty routes.txt (every cable gone at
-    // the next start: review, 2026-12-12).
-    const std::wstring tmp = RoutesFile() + L".new";
-    bool ok;
-    {
-        std::ofstream f(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-        f << text;
-        f.flush();
-        ok = static_cast<bool>(f);
-    }
-    ok = ok && MoveFileExW(tmp.c_str(), RoutesFile().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    if (!ok) Problem("cannot write routes.txt (error %lu): the cables are kept until Hovercraft Audio ends", GetLastError());
+    // the next start: review, 2026-12-12). On the disk before the move, which
+    // the power cut needs (router_logic.h WriteStateFile: audit of 1.2.0, RTR-8).
+    if (!WriteStateFile(RoutesFile(), text))
+        Problem("cannot write routes.txt (error %lu): the cables are kept until Hovercraft Audio ends", GetLastError());
 }
 
 // At the start; again (again = true) every 10 s while routes.txt could not be
@@ -1008,8 +1061,8 @@ std::mutex g_asioMutex;
 // unplugged, no clock) and Windows sound plays instead, look now and then
 // whether it can be opened now; if so, switch back to it (the apps restart
 // once). A look first only loads the driver and calls its init; only when that
-// works is it opened fully (never started: no sound). Its sample rate is never
-// touched. Each look that fails (or switch back that does not play) makes the
+// works is it opened fully (never started: no sound). The full open sets the
+// rate chosen in Settings, if one is chosen. Each look that fails (or switch back that does not play) makes the
 // next come later: 10 s, 30 s, 2 min, then every 5 min. Something plugged in
 // starts that over, with a look about a second later.
 std::string AsioHolder();
@@ -1076,7 +1129,14 @@ void ProbeThread() {
     CoUninitialize();
 }
 std::unique_ptr<Device> MakeDevice(const std::string& kind) {
-    if (kind == "null") return MakeNullDevice();
+    if (kind == "null") {
+        // The silent test clock: dev builds only (state.h DeviceKindUsable). The
+        // pipe and the command line refuse it in the release; should it be
+        // asked for here all the same, Windows sound plays, never silence
+        // (audit of 1.2.0, RTR-6). (Clock thread: said once, not every 2 s.)
+        if (DeviceKindUsable(kind)) return MakeNullDevice();
+        ClockSay(kWarn, "the silent test clock is not part of this build: playing on Windows sound");
+    }
     if (kind == "asio") return MakeAsioDevice();
     return MakeWasapiDevice();
 }
@@ -1341,6 +1401,10 @@ void HousekeepingThread() {
     uint32_t procPid[kMaxClients] = {};
     ULONGLONG procRetry[kMaxClients] = {};
     std::string seen[kMaxClients];
+    // Who the log last said is in each place (router_logic.h SlotChange).
+    uint32_t toldPid[kMaxClients] = {};
+    uint64_t toldCycles[kMaxClients] = {};
+    std::string toldApp[kMaxClients];
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     const double cpus = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
@@ -1479,11 +1543,8 @@ void HousekeepingThread() {
                 }
                 if (ended) {
                     Warn("%s (pid %u) went away without closing the driver (closed or crashed): its place is freed", WideToUtf8(sl.app).c_str(), pid);
-                    sl.activeIn.store(0);
-                    sl.activeOut.store(0);
-                    sl.app[0] = 0;
-                    sl.pid.store(0);
-                    sl.state.store(kSlotFree);
+                    FreeLeftSlot(sl);
+                    if (toldPid[s] == pid) toldPid[s] = 0;  // said just now: not "closed the driver" as well
                 }
             }
             const std::string now = sl.state.load() == kSlotFree
@@ -1492,11 +1553,24 @@ void HousekeepingThread() {
                                               std::to_string(sl.activeIn.load()) + ":" +
                                               std::to_string(sl.activeOut.load());
             if (now != seen[s]) {
-                if (!now.empty() && seen[s].empty())
-                    Log("slot %d: %s (pid %u) opened the driver", s, WideToUtf8(sl.app).c_str(), sl.pid.load());
                 seen[s] = now;
                 changed = true;
             }
+            // An app's leaving is said as plainly as its arrival, once each, and
+            // so is one that closed the driver and opened it again between two
+            // looks (audit of 1.2.0, DOC-5). Its pid is written last when it takes
+            // a place and its periods start at 0 again (the driver), so the name
+            // is whole by the time the pid is seen.
+            const uint32_t pidNow = sl.state.load() == kSlotFree ? 0 : sl.pid.load();
+            const uint64_t cyclesNow = pidNow ? sl.cyclesDone.load() : 0;
+            const SlotNews news = SlotChange(toldPid[s], toldCycles[s], pidNow, cyclesNow);
+            if (news.closed) Log("%s", SlotLine(s, toldApp[s], toldPid[s], false).c_str());
+            if (news.closed || news.opened) {
+                toldPid[s] = pidNow;
+                toldApp[s] = pidNow ? WideToUtf8(sl.app) : std::string();
+            }
+            if (news.opened) Log("%s", SlotLine(s, toldApp[s], pidNow, true).c_str());
+            toldCycles[s] = cyclesNow;
         }
         if (changed) g_rebuild.store(true);
         Sleep(50);
@@ -1524,16 +1598,7 @@ void SaveSounds() {
         for (const SoundBox& sb : g_sounds)
             if (!sb.exe.empty()) text += sb.exe + "\n";
     }
-    const std::wstring tmp = SoundsFile() + L".new";
-    bool ok;
-    {
-        std::ofstream f(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-        f << text;
-        f.flush();
-        ok = static_cast<bool>(f);
-    }
-    if (!ok || !MoveFileExW(tmp.c_str(), SoundsFile().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        Problem("cannot write sounds.txt (error %lu)", GetLastError());
+    if (!WriteStateFile(SoundsFile(), text)) Problem("cannot write sounds.txt (error %lu)", GetLastError());
 }
 
 // At the start; again (again = true) every 10 s while sounds.txt could not be
@@ -1858,19 +1923,24 @@ std::string Handle(const std::string& request) {
         return t;
     }
     if (cmd == "device") {
-        // device wasapi | device asio <driver name> | device null
+        // device wasapi | device asio <driver name> | device null (the silent
+        // test clock: dev builds only, for the tests. The release took it too,
+        // answered ok, and every app went silent: audit of 1.2.0, RTR-6.)
         const size_t s2 = arg.find(' ');
         const std::string kind = arg.substr(0, s2);
         const std::string name = s2 == std::string::npos ? "" : arg.substr(s2 + 1);
+        if (kind == "null" && !DeviceKindUsable(kind))
+            return "error the silent test clock is not part of this build (nothing was changed). Use: device wasapi | "
+                   "device asio <driver name>\n";
         if (kind == "wasapi" || kind == "null") {
-            ChooseDevice(kind, L"");
+            ChooseDevice(kind, L"", kByPipe);
             return "ok reopening on " + kind + "\n";
         }
         if (kind == "asio" && !name.empty()) {
             bool known = false;
             for (const std::wstring& n : ListAsioDrivers()) known = known || Narrow(n) == name;
             if (!known) return "error no ASIO driver called '" + name + "'\n";
-            ChooseDevice(kind, Wide(name));
+            ChooseDevice(kind, Wide(name), kByPipe);
             return "ok reopening on " + name + "\n";
         }
         return "error use: device wasapi | device asio <driver name>\n";
@@ -1973,6 +2043,8 @@ std::string Handle(const std::string& request) {
         std::istringstream in(arg);
         std::string kv;
         bool save = false;
+        uint32_t rateNow = 0, framesNow = 0;
+        bool micNow = false;
         {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
         // All checked first: a bad one changes nothing at all.
@@ -2016,8 +2088,16 @@ std::string Handle(const std::string& request) {
             } else if (k == "mode") g_opt.cfg.mode = kv.substr(eq + 1);
             else return "error bad " + kv + "\n";
         }
+        rateNow = g_opt.device == "null" ? g_opt.cfg.rate : g_opt.cfg.chosenRate;
+        framesNow = g_opt.cfg.forceFrames ? g_opt.cfg.frames : 0;
+        micNow = g_opt.cfg.capture;
         }
-        if (save) SaveDevice();
+        // Said as chosen: a new rate or buffer restarts every app, and the log
+        // did not tell who had asked for it (audit of 1.2.0, DOC-4).
+        if (save) {
+            Log("%s", SettingsChosenLine(rateNow, framesNow, micNow).c_str());
+            SaveDevice();
+        }
         g_reopen.store(true);
         return "ok reopening\n";
     }
@@ -2033,13 +2113,13 @@ std::string Handle(const std::string& request) {
         // on it then wait for that one (up to 15 s) instead of going straight
         // to the device and back again.
         if (arg == "restart") g_restart.store(true);
-        g_quit.store(true);
+        QuitBecause("it was turned off by the window, the setup or a command");
         return "ok bye\n";
     }
     return "error commands: status, peaks, devices, device wasapi|asio <name>, panel, rates, log <n>, routes, "
            "sounds, capture [add|del <program>], "
-           "routes set\\n<lines>, routes default, add <route>, del <n>, config frames=.. capture=0|1 "
-           "(rate=.. on the test clock only), autostart [on|off], update [check|on|off|install], quit [restart]\n";
+           "routes set\\n<lines>, routes default, add <route>, del <n>, config rate=.. frames=.. capture=0|1 "
+           "(rate and frames 0: the device's own), autostart [on|off], update [check|on|off|install], quit [restart]\n";
 }
 
 // Waits for an overlapped pipe call, at most ms; one that does not finish is
@@ -2159,12 +2239,18 @@ void TrayNote(const std::wstring& title, const std::wstring& text) {
 }
 
 int g_trayFails = 0;  // failed updates the tray has told of
+// Whether Windows has taken the icon, and how often it has refused it since
+// (router_logic.h TrayRetryDue). Main thread.
+bool g_trayOn = false;
+int g_trayTries = 0, g_trayTicks = 0;
 
 bool UpdateBusy(const updater::View& u) {
     return u.job == "downloading" || u.job == "checking" || u.job == "starting" || u.job == "started";
 }
 
 void TrayWatchUpdate() {
+    // (A note needs the icon: told once it is there, not lost. Audit of 1.2.0, RTR-11.)
+    if (!g_trayOn) return;
     const updater::View u = updater::Get();
     // (Also after an earlier failed update: review, 2026-12-10.)
     if (u.behind > 0 && u.canInstall && !u.noticed && !u.seen && !UpdateBusy(u)) {
@@ -2196,7 +2282,33 @@ void TrayIcon(DWORD what) {
     nid.hIcon = icon;
     g_lastTip = TrayTip();
     wcsncpy(nid.szTip, g_lastTip.c_str(), 127);
-    Shell_NotifyIconW(what, &nid);
+    if (what == NIM_DELETE) {
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        g_trayOn = false;
+        return;
+    }
+    // Windows' answer counts: at sign-in, when it is at its busiest, it may
+    // refuse the icon and send no "taskbar created" afterwards. The icon was
+    // added once and the answer never looked at, so the router then ran with
+    // no icon, no menu and no Quit until the next sign-in (audit of 1.2.0,
+    // RTR-11). Refused: tried again from the timer (TrayProc).
+    bool ok;
+    if (what == NIM_MODIFY && g_trayOn) {
+        ok = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+    } else {
+        // Added. Or it is there already, although Windows said no to an
+        // earlier adding (its answer came too late): then a change of it works.
+        ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+    }
+    g_trayOn = ok;
+    g_trayTicks = 0;
+    if (ok) {
+        if (g_trayTries) Log("the icon by the clock is there now (try %d)", g_trayTries + 1);
+        g_trayTries = 0;
+    } else if (g_trayTries++ == 0) {
+        Warn("Windows did not take the icon by the clock (it is busy, or there is no taskbar yet): trying again. "
+             "Meanwhile the window opens from the Start menu or the desktop icon.");
+    }
 }
 
 bool AppsOpen() {
@@ -2287,8 +2399,8 @@ void TrayMenu() {
         }
     } else if (cmd == kCmdUpdateCheck) updater::Command("check");
     else if (cmd == kCmdUpdateOn) updater::Command(u.on ? "off" : "on");
-    else if (cmd == kCmdWasapi) ChooseDevice("wasapi", L"");
-    else if (cmd >= kCmdAsio0 && cmd < kCmdAsio0 + drivers.size()) ChooseDevice("asio", drivers[cmd - kCmdAsio0]);
+    else if (cmd == kCmdWasapi) ChooseDevice("wasapi", L"", kByTray);
+    else if (cmd >= kCmdAsio0 && cmd < kCmdAsio0 + drivers.size()) ChooseDevice("asio", drivers[cmd - kCmdAsio0], kByTray);
     else if (cmd == kCmdQuit) {
         // Asked only while apps are open. They keep their sound (their driver
         // plays straight to the device then); only the cables between apps stop.
@@ -2297,7 +2409,7 @@ void TrayMenu() {
                                         L". Cables between apps stop until Hovercraft Audio is started again from its "
                                         L"icon.\n\nQuit Hovercraft Audio?").c_str(),
                                        AR_NAME_W, MB_OKCANCEL | MB_ICONINFORMATION) == IDOK)
-            g_quit.store(true);
+            QuitBecause("Quit was chosen in the menu of the icon by the clock");
     }
 }
 
@@ -2318,10 +2430,28 @@ LRESULT CALLBACK TrayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             // for): the probe looks in about a second, its wait started over.
             if (wp == DBT_DEVICEARRIVAL || wp == DBT_DEVNODES_CHANGED) g_deviceArrived.store(true);
             return TRUE;
+        case WM_QUERYENDSESSION:
+            return TRUE;  // (never the one that holds Windows up)
+        case WM_ENDSESSION:
+            // Windows shuts down or restarts, or the user signs out. Said here
+            // and now: Windows may end the process any time after this message,
+            // so the rest of the stop runs only as far as it lets it. Before,
+            // such a run's log just ended, like one of a crash: 13 of 22 in the
+            // owner's own (audit of 1.2.0, RTR-7 / DOC-5).
+            if (wp) {
+                QuitBecause((lp & ENDSESSION_LOGOFF) ? "the user is signing out of Windows"
+                                                     : "Windows is shutting down or restarting");
+                SayStopping();
+            }
+            return 0;
         case WM_TIMER:
             if (g_quit.load()) DestroyWindow(h);
             else {
-                if (TrayTip() != g_lastTip) TrayIcon(NIM_MODIFY);
+                if (!g_trayOn) {
+                    if (TrayRetryDue(g_trayTries, ++g_trayTicks)) TrayIcon(NIM_ADD);
+                } else if (TrayTip() != g_lastTip) {
+                    TrayIcon(NIM_MODIFY);
+                }
                 TrayWatchUpdate();
             }
             return 0;
@@ -2334,6 +2464,15 @@ LRESULT CALLBACK TrayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void RunTray() {
+    // What this thread shows (the icon by the clock, its menu, the Update and
+    // Quit questions) is drawn for the screen's own scale, as the window is.
+    // On a screen at 150 % or 200 % the icon was a small picture stretched by
+    // Windows, and the menu and the questions were blurred (audit of 1.2.0,
+    // GAP-9). This thread only, not the whole program: the windows an ASIO
+    // driver makes inside the router (its settings panel, on the clock
+    // thread) stay as they were, scaled by Windows, since a panel not written
+    // for a scaled screen would come out tiny.
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW wc{};
     wc.lpfnWndProc = TrayProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -2348,7 +2487,7 @@ void RunTray() {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    g_quit.store(true);
+    QuitBecause("another program closed its hidden window (End task, or taskkill)");
 }
 
 // ---------------------------------------------------------------------------
@@ -2365,6 +2504,19 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
         if (a == L"--device" && next(v)) {
             o.device = Narrow(v);
             o.deviceGiven = true;
+            // wasapi or asio; null (the silent test clock) in dev builds only:
+            // the release started on it and nothing was heard (audit of 1.2.0,
+            // RTR-6). Said where it can be read: the log is not open yet.
+            if (!DeviceKindUsable(o.device)) {
+                std::fwprintf(stderr,
+                              L"--device %ls: this build has no such device. Use --device wasapi, or --device asio "
+                              L"--asio \"<driver name>\".\n",
+                              v.c_str());
+                StartNote("not started: --device %s is not a device of this build (use wasapi, or asio with --asio "
+                          "\"<driver name>\")",
+                          o.device.c_str());
+                return false;
+            }
         } else if (a == L"--asio" && next(v)) o.cfg.asioName = v;
         else if (a == L"--tray") o.tray = true;
         else if (a == L"--autostart") o.autostart = true;
@@ -2393,7 +2545,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options& o) {
 }
 
 BOOL WINAPI OnConsoleEvent(DWORD) {
-    g_quit.store(true);
+    QuitBecause("its console was closed (or Ctrl+C)");
     return TRUE;
 }
 
@@ -2430,16 +2582,28 @@ int wmain(int argc, wchar_t** argv) {
     // The log before the shared memory, so what is found there reaches the file.
     const std::wstring logPath = g_opt.stateDir + L"\\router.log";
     RotateLogIfBig(logPath);  // (the one before as router.log.old when it passed 1 MB: see LogV)
-    if (!Retry([&] { return (g_log = _wfopen(logPath.c_str(), L"a")) != nullptr; })) {
-        const int en = errno;
-        StartNote("cannot write %s (errno %d, error %lu)", Narrow(logPath).c_str(), en, GetLastError());
-    }
+    const bool logOpen = Retry([&] { return (g_log = _wfopen(logPath.c_str(), L"a")) != nullptr; });
+    const int logErrno = errno;
+    const DWORD logError = GetLastError();
     {
         std::lock_guard<std::mutex> lock(g_logMutex);
         g_logPath = logPath;
         g_logBytes = FileBytes(logPath);
     }
-    Log("---- %s starting (pid %lu)%s", AR_NAME, GetCurrentProcessId(), g_opt.autostart ? " at sign-in" : "");
+    if (!logOpen) {
+        StartNote("cannot write %s (errno %d, error %lu)", Narrow(logPath).c_str(), logErrno, logError);
+        // Said in the window's Log too, and LogV tries the file again every
+        // 5 s (it stayed shut for the whole run: audit of 1.2.0, RTR-7).
+        Problem("cannot write router.log (error %lu): until it can be written, the log is only here, in the Log tab", logError);
+    }
+    {
+        // The version, the day and "as administrator" on a run's first line
+        // (router_logic.h StartLine: audit of 1.2.0, DOC-3).
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        Log("%s", StartLine(AR_NAME, AR_VERSION_TEXT, now, GetCurrentProcessId(), updater::RunsElevated(), g_opt.autostart)
+                      .c_str());
+    }
 
     // Who plays straight to the device (protocol.h). Created zeroed if no
     // driver has made it yet.
@@ -2464,7 +2628,13 @@ int wmain(int argc, wchar_t** argv) {
     }
     const bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
     g_hdr = static_cast<Header*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Header)));
-    if (!g_hdr) return 3;
+    if (!g_hdr) {
+        // (It ended here with no line at all: audit of 1.2.0, RTR-15.)
+        Problem("the shared memory is there but cannot be used (%lu): Hovercraft Audio cannot start. Close the apps that "
+                "play through it, then start it again.",
+                GetLastError());
+        return 3;
+    }
     if (!existed || g_hdr->magic != kMagic || g_hdr->version != kVersion) {
         std::memset(static_cast<void*>(g_hdr), 0, sizeof(Header));
         g_hdr->magic = kMagic;
@@ -2481,7 +2651,12 @@ int wmain(int argc, wchar_t** argv) {
     }
     const bool extraExisted = GetLastError() == ERROR_ALREADY_EXISTS;
     g_extra = static_cast<ExtraSlots*>(MapViewOfFile(extraMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ExtraSlots)));
-    if (!g_extra) return 3;
+    if (!g_extra) {
+        Problem("the shared memory for apps 9-16 is there but cannot be used (%lu): Hovercraft Audio cannot start. Close "
+                "the apps that play through it, then start it again.",
+                GetLastError());
+        return 3;
+    }
     if (!extraExisted || g_extra->magic != kExtraMagic || g_extra->version != kVersion) {
         std::memset(static_cast<void*>(g_extra), 0, sizeof(ExtraSlots));
         g_extra->magic = kExtraMagic;
@@ -2560,7 +2735,7 @@ int wmain(int argc, wchar_t** argv) {
     if (g_opt.tray) RunTray();
     while (!g_quit.load()) Sleep(100);
     const bool restart = g_restart.load();
-    Log(restart ? "stopping for a restart: the apps on it wait up to 15 s for the new router" : "stopping");
+    SayStopping();
     updater::Stop();
     clock.join();
     house.join();

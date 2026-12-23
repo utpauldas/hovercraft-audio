@@ -12,7 +12,8 @@
 // %TEMP%\HovercraftAudioSetup.log and the exit code is 0 when all went well
 // (1: failed; 2: installed, but the named device was not found; 3: cancelled;
 // 4: another Hovercraft Audio setup was running; 5: Windows too old, see
-// ar::WindowsSupported):
+// ar::WindowsSupported; 6: a newer version is installed and nothing was
+// changed, see ar::RefusesOlder):
 //   /S [/device="<ASIO driver>"|/device=wasapi] [/autostart] [/noupdates] [/inputs|/noinputs]
 //                              (Start with Windows is off unless /autostart;
 //                              /noautostart is still taken and changes nothing.
@@ -30,6 +31,13 @@
 // over an install, starts it again only if it was running before. While it is
 // off, apps on the driver play straight to the chosen device (owner, 2026-12-10).
 // Only one setup runs at a time (AR_SETUP_MUTEX_W).
+//
+// Over an install (audit of 1.2.0): the setup looks at the version installed.
+// It says "Update" only when it is the newer one. When it is the older one,
+// its window says so and puts the older version back only if that is chosen
+// there; /S and /update change nothing then (exit code 6). Run again by hand
+// over an install, it keeps what it does not ask about: the sample rate and
+// buffer chosen in the window's Settings (device.txt's other lines).
 //
 // The window runs as the user. Only the machine part (Program Files, the
 // driver, the sign-in entry, the Apps list, the icons) runs as administrator:
@@ -89,6 +97,20 @@ std::string Utf8(const std::wstring& w) {
     return s;
 }
 
+// What did not work on the way, with Windows' own error number: for the
+// setup's log, not its pages (audit of 1.2.0, SET-8: the log said "could not"
+// without the reason). A number above 65535 is an HRESULT, said in hex.
+std::vector<std::string> g_notes;
+
+std::string ErrorText(unsigned long e) {
+    if (e <= 0xFFFF) return "Windows error " + std::to_string(e);
+    char hex[24];
+    std::snprintf(hex, sizeof hex, "error 0x%08lX", e);
+    return hex;
+}
+
+void Note(const std::string& what, unsigned long e) { g_notes.push_back(what + ": " + ErrorText(e)); }
+
 fs::path KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR p = nullptr;
     fs::path r;
@@ -106,12 +128,15 @@ fs::path ShortcutPath() { return KnownFolder(FOLDERID_CommonPrograms) / (std::ws
 fs::path DesktopShortcutPath() { return KnownFolder(FOLDERID_PublicDesktop) / (std::wstring(AR_NAME_W) + L".lnk"); }
 
 bool SetString(HKEY root, const wchar_t* key, const wchar_t* name, const std::wstring& value) {
-    return RegSetKeyValueW(root, key, name, REG_SZ, value.c_str(), static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) ==
-           ERROR_SUCCESS;
+    const LSTATUS s = RegSetKeyValueW(root, key, name, REG_SZ, value.c_str(), static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+    if (s != ERROR_SUCCESS) Note("registry: could not write " + Utf8(key) + "\\" + Utf8(name), static_cast<unsigned long>(s));
+    return s == ERROR_SUCCESS;
 }
 
 bool SetDword(HKEY root, const wchar_t* key, const wchar_t* name, DWORD value) {
-    return RegSetKeyValueW(root, key, name, REG_DWORD, &value, sizeof value) == ERROR_SUCCESS;
+    const LSTATUS s = RegSetKeyValueW(root, key, name, REG_DWORD, &value, sizeof value);
+    if (s != ERROR_SUCCESS) Note("registry: could not write " + Utf8(key) + "\\" + Utf8(name), static_cast<unsigned long>(s));
+    return s == ERROR_SUCCESS;
 }
 
 // ASIO drivers on this PC (not Hovercraft Audio's own).
@@ -252,9 +277,15 @@ fs::path TempCopy() {
     GetTempPathW(MAX_PATH, tmp);
     const fs::path dir = fs::path(tmp) / (L"HovercraftAudioSetup-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                                           std::to_wstring(GetTickCount64()));
-    if (!CreateDirectoryW(dir.c_str(), nullptr)) return {};
+    if (!CreateDirectoryW(dir.c_str(), nullptr)) {
+        Note("could not make the folder " + Utf8(dir.wstring()), GetLastError());
+        return {};
+    }
     const fs::path copy = dir / AR_SETUP_EXE;
-    if (!CopyFileW(SelfPath().c_str(), copy.c_str(), TRUE)) return {};
+    if (!CopyFileW(SelfPath().c_str(), copy.c_str(), TRUE)) {
+        Note("could not copy the setup to " + Utf8(copy.wstring()), GetLastError());
+        return {};
+    }
     // The copy took the download's "came from the internet" mark along (its
     // Zone.Identifier stream), and Windows warned once more for it on a first
     // install. The user already allowed the original (1.0.0 bug round, 2026-12-13).
@@ -262,11 +293,35 @@ fs::path TempCopy() {
     return copy;
 }
 
+fs::path OldInstallDir();                      // (below)
+std::wstring LongPath(const std::wstring& p);  // (below)
+
+// Where a router keeps the setup its Update downloaded (upd::UpdatesDir): the
+// "updates" folder in its state folder (run as the user) or in its own folder
+// under Program Files (run as administrator); Audio Router's the same (up to
+// 0.2.8). The state folder both as Windows names it and as %LOCALAPPDATA%
+// says, which is what the router goes by (ar::StateDirFor).
+std::vector<std::wstring> OwnUpdatesFolders() {
+    const fs::path local = KnownFolder(FOLDERID_LocalAppData);
+    std::vector<fs::path> dirs = {UserDir() / L"updates", InstallDir() / L"updates", local / AR_OLD_STATE_FOLDER / L"updates",
+                                  OldInstallDir() / L"updates"};
+    wchar_t env[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", env, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+        for (const wchar_t* f : {AR_STATE_FOLDER, AR_OLD_STATE_FOLDER}) dirs.push_back(fs::path(env) / f / L"updates");
+    std::vector<std::wstring> out;
+    for (const fs::path& d : dirs)
+        if (d.is_absolute()) out.push_back(LongPath(d.wstring()));
+    return out;
+}
+
 // Deletes this setup's own file once this process has ended, when an Update
-// downloaded it (IsDownloadedSetup): as the folder below, the same way.
+// downloaded it (IsDownloadedSetup): as the folder below, the same way. Only
+// from one of our own updates folders, by the whole path: a setup kept in any
+// folder called "updates" deleted itself too (audit of 1.2.0, UPD-8).
 void DeleteSelfAfterExit() {
     const fs::path self = SelfPath();
-    if (!ar::IsDownloadedSetup(self.wstring())) return;
+    if (!ar::IsDownloadedSetup(LongPath(self.wstring()), OwnUpdatesFolders())) return;
     // ...and its updates folder and the one above it when that leaves them empty
     // (after Audio Router: C:\Program Files\Audio Router\updates stayed, empty,
     // studio PC 2026-12-12). rmdir takes only an empty folder.
@@ -341,7 +396,12 @@ int RunElevatedAndWait(const fs::path& exe, const std::wstring& args) {
     sei.lpDirectory = dir.c_str();
     sei.nShow = SW_HIDE;
     sei.hwnd = g_hwnd;
-    if (!ShellExecuteExW(&sei)) return GetLastError() == ERROR_CANCELLED ? -2 : -1;
+    if (!ShellExecuteExW(&sei)) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_CANCELLED) return -2;
+        Note("could not start " + Utf8(file) + " as administrator", e);
+        return -1;
+    }
     if (!sei.hProcess) return -1;
     WaitForSingleObject(sei.hProcess, INFINITE);
     DWORD code = 1;
@@ -406,8 +466,6 @@ const Payload kFiles[] = {
 bool RouterCall(const std::string& request, std::string& reply, DWORD timeoutMs) {
     return ar::PipeCall(request, reply, timeoutMs, false, false);
 }
-
-fs::path OldInstallDir();  // (below)
 
 // Whether a process is our router: the installed one, or Audio Router's in its
 // old folder. The pid comes from whoever answers on the pipe, so it is looked
@@ -478,20 +536,24 @@ void WaitRouterGone(DWORD ms) {
 // folder as the working folder.
 bool MakeShortcut(const fs::path& lnk, const fs::path& target) {
     IShellLinkW* sl = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&sl))))
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&sl));
+    if (FAILED(hr)) {
+        Note("could not make the icon " + Utf8(lnk.wstring()), static_cast<unsigned long>(hr));
         return false;
+    }
     sl->SetPath(target.c_str());
     sl->SetWorkingDirectory(target.parent_path().c_str());
     sl->SetIconLocation(target.c_str(), 0);
     sl->SetDescription(L"Starts Hovercraft Audio and opens its window: cables between your music apps and the sound device");
     IPersistFile* pf = nullptr;
-    bool ok = false;
-    if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf)))) {
-        ok = SUCCEEDED(pf->Save(lnk.c_str(), TRUE));
+    hr = sl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&pf));
+    if (SUCCEEDED(hr)) {
+        hr = pf->Save(lnk.c_str(), TRUE);
         pf->Release();
     }
     sl->Release();
-    return ok;
+    if (FAILED(hr)) Note("could not make the icon " + Utf8(lnk.wstring()), static_cast<unsigned long>(hr));
+    return SUCCEEDED(hr);
 }
 
 // ---------------------------------------------------------------------------
@@ -694,7 +756,8 @@ bool MachineInstall(bool update, std::string& err) {
     if (!fs::equivalent(SelfPath(), setupCopy, ec)) {
         std::vector<char> bytes;
         if (!ar::ReadWholeFile(SelfPath().wstring(), bytes) || bytes.empty()) {
-            err = "could not read this setup file (" + Utf8(SelfPath().wstring()) + ")" + kAntivirus;
+            const DWORD e = GetLastError();
+            err = "could not read this setup file (" + Utf8(SelfPath().wstring()) + ")" + (e ? ": " + ErrorText(e) : "") + kAntivirus;
             return false;
         }
         if (!WriteReplacing(setupCopy, bytes.data(), bytes.size(), err)) {
@@ -703,8 +766,10 @@ bool MachineInstall(bool update, std::string& err) {
         }
     }
     const std::wstring setupCmd = L"\"" + setupCopy.wstring() + L"\" /uninstall";
+    // (The version is written further down, once the programs are in place:
+    // up to 1.2.0 it was written here, and after an update that failed on a
+    // file the Apps list already said the new version: audit of 1.2.0, SET-3.)
     SetString(HKEY_LOCAL_MACHINE, kUninstallKey, L"DisplayName", AR_NAME_W);
-    SetString(HKEY_LOCAL_MACHINE, kUninstallKey, L"DisplayVersion", AR_WIDEN(AR_VERSION_TEXT));
     SetString(HKEY_LOCAL_MACHINE, kUninstallKey, L"Publisher", L"Samz Paul");
     SetString(HKEY_LOCAL_MACHINE, kUninstallKey, L"DisplayIcon", (dir / AR_ROUTER_EXE).wstring() + L",0");
     SetString(HKEY_LOCAL_MACHINE, kUninstallKey, L"InstallLocation", dir.wstring());
@@ -729,10 +794,14 @@ bool MachineInstall(bool update, std::string& err) {
     // Every program is there now: one an antivirus took away right after it was
     // written is named here, not later as a driver that does not register.
     for (const Payload& p : kFiles) {
-        if (!p.required || fs::exists(dir / p.name, ec)) continue;
-        err = Utf8(p.name) + " is missing in " + Utf8(dir.wstring()) + " after it was written" + kAntivirus;
+        if (!p.required || GetFileAttributesW((dir / p.name).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        err = Utf8(p.name) + " is missing in " + Utf8(dir.wstring()) + " after it was written: " + ErrorText(GetLastError()) +
+              kAntivirus;
         return false;
     }
+    // Only now does the Apps list say this version: it is also what the next
+    // setup reads as the version installed (InstalledVersion).
+    SetString(HKEY_LOCAL_MACHINE, kUninstallKey, L"DisplayVersion", AR_WIDEN(AR_VERSION_TEXT));
     std::uintmax_t bytes = 0;
     for (const auto& e : fs::directory_iterator(dir, ec))
         if (e.is_regular_file(ec)) bytes += e.file_size(ec);
@@ -743,12 +812,18 @@ bool MachineInstall(bool update, std::string& err) {
     // Its own folder and System32 only, when it loads what it needs.
     HMODULE drv = LoadLibraryExW((dir / AR_DRIVER_DLL).c_str(), nullptr,
                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    // (Why not, for the log: Windows' error when it does not load, else what
+    // its DllRegisterServer answered: audit of 1.2.0, SET-8.)
+    unsigned long why = drv ? 0 : GetLastError();
     using RegFn = HRESULT(STDAPICALLTYPE*)();
     RegFn reg = drv ? reinterpret_cast<RegFn>(reinterpret_cast<void*>(GetProcAddress(drv, "DllRegisterServer"))) : nullptr;
-    const bool registered = reg && SUCCEEDED(reg());
+    if (drv && !reg) why = GetLastError();
+    const HRESULT hr = reg ? reg() : E_FAIL;
+    if (reg && FAILED(hr)) why = static_cast<unsigned long>(hr);
+    const bool registered = reg && SUCCEEDED(hr);
     if (drv) FreeLibrary(drv);
     if (!registered) {
-        err = fs::exists(dir / AR_DRIVER_DLL, ec) ? "the driver could not be registered"
+        err = fs::exists(dir / AR_DRIVER_DLL, ec) ? "the driver could not be registered: " + ErrorText(why)
                                                   : "the driver (" + Utf8(AR_DRIVER_DLL) + ") is missing" + kAntivirus;
         return false;
     }
@@ -783,6 +858,15 @@ bool MachineInstall(bool update, std::string& err) {
     return true;
 }
 
+// One of the user's small files (autostart.txt, device.txt, update.txt),
+// written whole. One that cannot be written is noted in the log with Windows'
+// error number (audit of 1.2.0, SET-8).
+void WriteUserFile(const wchar_t* name, const std::string& text) {
+    const fs::path file = UserDir() / name;
+    DWORD e = 0;
+    if (!ar::WriteWholeFile(file, text.data(), text.size(), e)) Note("could not write " + Utf8(file.wstring()), e);
+}
+
 // restartRouter: an update, or the setup run again over an install, and a
 // router was running before the setup stopped it: it is started again
 // (1.0.0 bug round, 2026-12-13: run again, it was left stopped). Otherwise the
@@ -803,16 +887,17 @@ bool UserInstall(const Choices& ch, const std::vector<std::wstring>& drivers, bo
         // (review, 2026-12-10: they were written again from a snapshot).
         Step("Kept: the sound device, Start with Windows, updates, every cable and preset");
     } else {
+        WriteUserFile(L"autostart.txt", ch.autostart ? "1\n" : "0\n");
         {
-            std::ofstream f(UserDir() / L"autostart.txt", std::ios::binary | std::ios::trunc);
-            f << (ch.autostart ? "1\n" : "0\n");
-        }
-        {
-            std::ofstream f(UserDir() / L"device.txt", std::ios::binary | std::ios::trunc);
-            if (ch.device > 0 && ch.device <= static_cast<int>(drivers.size()))
-                f << "kind=asio\nname=" << Utf8(drivers[ch.device - 1]) << "\ncapture=" << (ch.capture ? 1 : 0) << "\n";
-            else
-                f << "kind=wasapi\nname=\ncapture=" << (ch.capture ? 1 : 0) << "\n";
+            // The device and the microphone as chosen here; what the setup does
+            // not ask about stays as it is in the device.txt there was: the
+            // sample rate and buffer chosen in the window's Settings (audit of
+            // 1.2.0, RTR-9: the setup run again over an install dropped them).
+            std::vector<char> was;
+            ar::ReadWholeFile((UserDir() / L"device.txt").wstring(), was);
+            const bool asio = ch.device > 0 && ch.device <= static_cast<int>(drivers.size());
+            WriteUserFile(L"device.txt", ar::MergeDeviceText(std::string(was.begin(), was.end()), asio ? "asio" : "wasapi",
+                                                             asio ? Utf8(drivers[ch.device - 1]) : std::string(), ch.capture));
         }
         Step(std::string("Sound device: ") + (ch.device > 0 ? Utf8(drivers[ch.device - 1]) + " (ASIO)" : "Windows sound") +
              (ch.autostart ? "; starts with Windows" : "; starts from its icon (not with Windows)"));
@@ -820,10 +905,7 @@ bool UserInstall(const Choices& ch, const std::vector<std::wstring>& drivers, bo
         // makes the install's number at its first look. Left alone when unchanged.
         // A silent install by an administrator sets it for every user as well.
         if (IsElevated()) SetUpdatesForEveryone(ch.updates);
-        if (ch.updates != UpdatesOn()) {
-            std::ofstream f(UserDir() / L"update.txt", std::ios::binary | std::ios::trunc);
-            f << (ch.updates ? "on=1\n" : "on=0\n");
-        }
+        if (ch.updates != UpdatesOn()) WriteUserFile(L"update.txt", ch.updates ? "on=1\n" : "on=0\n");
         Step(ch.updates ? "Looks for updates once a week" : "Does not look for updates");
     }
 
@@ -851,9 +933,16 @@ bool MachineUninstall(std::string& err) {
     CloseWindows();
     StopRouter(false);
     // Our entries only (another product may use a name alike): checked by class id.
-    if (AsioEntryIsOurs(AR_DRIVER_NAME_W)) RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO\\" AR_DRIVER_NAME_W);
-    if (AsioEntryIsOurs(AR_OLD_NAME_W)) RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ASIO\\" AR_OLD_NAME_W);
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CLSID\\" AR_CLSID_TEXT);
+    // (One that is there and cannot be taken away is noted in the log with
+    // Windows' error number: audit of 1.2.0, SET-8.)
+    auto dropKey = [](const wchar_t* key) {
+        const LSTATUS s = RegDeleteTreeW(HKEY_LOCAL_MACHINE, key);
+        if (s != ERROR_SUCCESS && s != ERROR_FILE_NOT_FOUND)
+            Note("registry: could not delete " + Utf8(key), static_cast<unsigned long>(s));
+    };
+    if (AsioEntryIsOurs(AR_DRIVER_NAME_W)) dropKey(L"SOFTWARE\\ASIO\\" AR_DRIVER_NAME_W);
+    if (AsioEntryIsOurs(AR_OLD_NAME_W)) dropKey(L"SOFTWARE\\ASIO\\" AR_OLD_NAME_W);
+    dropKey(L"SOFTWARE\\Classes\\CLSID\\" AR_CLSID_TEXT);
     RemoveOldInstall();  // Audio Router's leftovers, if any
     Step("ASIO driver removed from Windows' list");
     HKEY run;
@@ -861,7 +950,7 @@ bool MachineUninstall(std::string& err) {
         RegDeleteValueW(run, AR_ID_W);
         RegCloseKey(run);
     }
-    RegDeleteTreeW(HKEY_LOCAL_MACHINE, kUninstallKey);
+    dropKey(kUninstallKey);
     for (const fs::path& lnk : {ShortcutPath(), DesktopShortcutPath()}) {
         if (!fs::remove(lnk, ec)) continue;
         // The desktop shows a removed icon until it is told, as for Audio
@@ -877,7 +966,10 @@ bool MachineUninstall(std::string& err) {
     for (const fs::path& p : files) {
         bool renamed = false;  // (only renamed, to go at the restart: said so below, 1.0.0 bug round)
         if (fs::is_directory(p, ec)) RemoveTree(p);
-        else if (!DeleteOrLater(p, &renamed)) later = true;
+        else if (!DeleteOrLater(p, &renamed)) {
+            Note("could not delete " + Utf8(p.wstring()), GetLastError());
+            later = true;
+        }
         if (renamed || fs::exists(p, ec)) later = true;
     }
     if (fs::exists(dir, ec) && !RemoveDirectoryW(dir.c_str())) {
@@ -942,6 +1034,7 @@ bool MachinePart(bool uninstall, bool update, std::string& err) {
     while (std::getline(in, line)) {
         while (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.rfind("step ", 0) == 0) Step(line.substr(5));
+        else if (line.rfind("note ", 0) == 0) g_notes.push_back(line.substr(5));  // (for the log)
         else if (line.rfind("error ", 0) == 0) err = line.substr(6);
     }
     in.close();
@@ -966,6 +1059,7 @@ int MachineWorker(bool uninstall, bool update, const fs::path& result) {
     ReleaseTakenMutex(busy);
     std::ofstream out(result, std::ios::binary | std::ios::trunc);
     for (const std::string& s : g_steps) out << "step " << s << "\n";
+    for (const std::string& s : g_notes) out << "note " << s << "\n";
     if (!ok) out << "error " << err << "\n";
     return ok ? 0 : 1;
 }
@@ -1062,6 +1156,12 @@ struct App {
     Choices ch;
     std::vector<std::wstring> drivers;
     bool installed = false;
+    // The version installed now ("" when not known) and what this setup is to
+    // it; goBack: the older version was chosen on the first page (audit of
+    // 1.2.0, GAP-2).
+    std::string installedVersion;
+    ar::OverInstall over = ar::OverInstall::New;
+    bool goBack = false;
     bool fromOldName = false;  // Audio Router (0.2.x, its old name) is installed here
     std::string error;
     ImFont* big = nullptr;
@@ -1096,9 +1196,14 @@ void Frame(App& a) {
 
     switch (a.page) {
         case Page::Welcome: {
-            Title(a, a.fromOldName ? "Audio Router becomes Hovercraft Audio " AR_VERSION_TEXT
-                     : a.installed ? "Update Hovercraft Audio " AR_VERSION_TEXT
-                                   : "Hovercraft Audio " AR_VERSION_TEXT);
+            // "Update" only when this setup is the newer one: an older setup
+            // said it too, and put the old programs back (audit of 1.2.0, GAP-2).
+            const bool older = a.over == ar::OverInstall::Older, again = a.over == ar::OverInstall::Again;
+            Title(a, older           ? "Hovercraft Audio " AR_VERSION_TEXT
+                     : a.fromOldName ? "Audio Router becomes Hovercraft Audio " AR_VERSION_TEXT
+                     : again         ? "Install Hovercraft Audio " AR_VERSION_TEXT " again"
+                     : a.installed   ? "Update Hovercraft Audio " AR_VERSION_TEXT
+                                     : "Hovercraft Audio " AR_VERSION_TEXT);
             // ("64-bit": the driver is for 64-bit apps only, 1.0.0 bug round, 2026-12-13.)
             ImGui::TextWrapped(
                 "A free ASIO driver and audio router for Windows. Several music apps (Ableton Live, VirtualDJ, "
@@ -1113,7 +1218,19 @@ void Frame(App& a) {
             ImGui::Spacing();
             ImGui::TextColored(Col(kHint), "Free software under the GNU General Public License version 3.");
             ImGui::TextColored(Col(kHint), "ASIO is a registered trademark of Steinberg Media Technologies GmbH.");
-            if (a.installed) {
+            if (older) {
+                // The older version goes back only when that is ticked here.
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_Text, Col(kAccent));
+                ImGui::TextWrapped("A newer version is installed: Hovercraft Audio %s. This setup is the older " AR_VERSION_TEXT
+                                   ", and installing it puts the older version back.",
+                                   a.installedVersion.c_str());
+                ImGui::PopStyleColor();
+                ImGui::Checkbox("Go back to the older version " AR_VERSION_TEXT, &a.goBack);
+            } else if (again) {
+                ImGui::Spacing();
+                ImGui::TextColored(Col(kLit), "Hovercraft Audio " AR_VERSION_TEXT " is installed already: this installs it again.");
+            } else if (a.installed) {
                 ImGui::Spacing();
                 ImGui::TextColored(Col(kLit), a.fromOldName ? "Audio Router is installed: Hovercraft Audio (its new name) takes its "
                                                               "place, keeping every choice. In Live, choose the driver \"" AR_DRIVER_NAME
@@ -1121,7 +1238,7 @@ void Frame(App& a) {
                                                             : "Hovercraft Audio is installed already: this puts the new version in its place.");
             }
             Bottom(btnH);
-            if (Pill("Next", true)) a.page = Page::Options;
+            if (Pill("Next", true, !older || a.goBack)) a.page = Page::Options;
             ImGui::SameLine();
             if (Pill("Cancel", false)) {
                 a.code = 3;
@@ -1332,9 +1449,26 @@ std::wstring ArgValue(const std::vector<std::wstring>& args, const std::wstring&
     return {};
 }
 
-// What was done, into %TEMP%\HovercraftAudioSetup.log (the router's Update points
+// The setup's log, %TEMP%\HovercraftAudioSetup.log (the router's Update points
 // there when an update did not finish): for the silent and the windowed setup.
-void WriteSetupLog(const App& a, bool ok) {
+// Every line starts with the date and time, and a run's first lines say which
+// setup it is, the switches it was started with, the user and whether it runs
+// as administrator (ar::SetupLogLine, ar::SetupLogStart; audit of 1.2.0, SET-8:
+// three runs in a row could not be told apart, nor when or as whom they ran).
+std::vector<std::wstring> g_switches;  // as this setup was started
+bool g_logStarted = false;
+
+void SetupLog(std::vector<std::string> lines) {
+    if (!g_logStarted) {
+        g_logStarted = true;
+        wchar_t user[257] = {};
+        DWORD n = 257;
+        GetUserNameW(user, &n);
+        const std::vector<std::string> first = ar::SetupLogStart(AR_NAME, AR_VERSION_TEXT, g_switches, Utf8(user), IsElevated());
+        lines.insert(lines.begin(), first.begin(), first.end());
+    }
+    SYSTEMTIME now;
+    GetLocalTime(&now);
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     // Audio Router 0.2.x's Update tells to look in AudioRouterSetup.log when the
@@ -1343,10 +1477,19 @@ void WriteSetupLog(const App& a, bool ok) {
     if (SelfPath().filename().wstring().rfind(L"AudioRouter-Setup-", 0) == 0) names.push_back(L"AudioRouterSetup.log");
     for (const std::wstring& name : names) {
         std::ofstream log(fs::path(tmp) / name, std::ios::binary | std::ios::app);
-        log << (a.uninstall ? "remove " : a.update ? "update to " : "install ") << AR_NAME " " AR_VERSION_TEXT
-            << (ok ? ": ok\n" : ": FAILED: " + a.error + "\n");
-        for (const std::string& s : g_steps) log << "  " << s << "\n";
+        for (const std::string& l : lines) log << ar::SetupLogLine(now, l);
     }
+}
+
+// What was done: the result, the steps shown on the last page, and what did
+// not work on the way with Windows' error number (g_notes).
+void WriteSetupLog(const App& a, bool ok) {
+    std::vector<std::string> lines = {std::string(a.uninstall ? "remove " : a.update ? "update to " : "install ") +
+                                      AR_NAME " " AR_VERSION_TEXT + (ok ? ": ok" : ": FAILED: " + a.error)};
+    if (!a.uninstall && a.goBack) lines.push_back("  over the newer " + a.installedVersion + ": chosen in the window");
+    for (const std::string& s : g_steps) lines.push_back("  " + s);
+    for (const std::string& s : g_notes) lines.push_back("  note: " + s);
+    SetupLog(lines);
 }
 
 int Silent(App& a, const std::vector<std::wstring>& args) {
@@ -1412,6 +1555,30 @@ bool RunsFromTempCopy() {
     return ar::IsPrivateSetupCopy(LongPath(self.wstring()), LongPath(tmp), AR_SETUP_EXE, inside);
 }
 
+// The version installed now, "" when there is none or it cannot be told: what
+// Windows' Apps list says (DisplayVersion, which an install writes once its
+// programs are in place); without that, the installed router's own version
+// (its file's Properties).
+std::string InstalledVersion() {
+    wchar_t text[64] = {};
+    DWORD size = sizeof text - sizeof(wchar_t);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kUninstallKey, L"DisplayVersion", RRF_RT_REG_SZ, nullptr, text, &size) == ERROR_SUCCESS &&
+        ar::upd::ValidVersion(Utf8(text)))
+        return Utf8(text);
+    const fs::path exe = InstallDir() / AR_ROUTER_EXE;
+    DWORD unused = 0;
+    const DWORD n = GetFileVersionInfoSizeW(exe.c_str(), &unused);
+    if (!n) return {};
+    std::vector<unsigned char> info(n);
+    VS_FIXEDFILEINFO* fixed = nullptr;
+    UINT len = 0;
+    if (!GetFileVersionInfoW(exe.c_str(), 0, n, info.data()) ||
+        !VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&fixed), &len) || !fixed || len < sizeof *fixed)
+        return {};
+    return std::to_string(HIWORD(fixed->dwFileVersionMS)) + "." + std::to_string(LOWORD(fixed->dwFileVersionMS)) + "." +
+           std::to_string(HIWORD(fixed->dwFileVersionLS));
+}
+
 // The Windows version, from RtlGetVersion (GetVersionEx says 6.2 to a program
 // without a manifest that names Windows 10). False when it cannot be read.
 bool WindowsVersion(unsigned long& major, unsigned long& minor, unsigned long& build) {
@@ -1438,6 +1605,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const std::vector<std::wstring> args = Args();
+    g_switches = args;  // (for the log's first lines)
     const bool silent = HasArg(args, L"/S") || HasArg(args, L"/s");
 
     // The part that runs as administrator, started by MachinePart.
@@ -1499,6 +1667,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             }
         }
     }
+    // The log's first lines now, so a run that ends badly later is still in it
+    // (the setup that only handed over above writes none: its copy does).
+    SetupLog({});
     // One setup at a time (1.0.0 bug round, 2026-12-13); taken after the
     // hand-over above, so the copy it starts is not kept waiting by it. Held
     // until this setup ends.
@@ -1509,6 +1680,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     HKEY k;
     a.installed = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kUninstallKey, 0, KEY_READ, &k) == ERROR_SUCCESS;
     if (a.installed) RegCloseKey(k);
+    // The version installed now, and what this setup is to it (audit of 1.2.0,
+    // GAP-2: it never looked). An older setup puts the older version back only
+    // when that is chosen in its window: without one (/S), and as an update
+    // (/update), it changes nothing. Removing is never refused.
+    a.installedVersion = InstalledVersion();
+    a.over = ar::OverInstalled(a.installed || !a.installedVersion.empty(), a.installedVersion, AR_VERSION_TEXT);
+    SetupLog({a.installedVersion.empty() ? std::string(a.installed ? "installed now: a version that is not known"
+                                                                   : "installed now: nothing")
+                                         : "installed now: " AR_NAME " " + a.installedVersion});
+    if (!a.uninstall && ar::RefusesOlder(a.over, silent, a.update))
+        return refuse("A newer version is installed: Hovercraft Audio " + a.installedVersion +
+                          ". This setup is the older " AR_VERSION_TEXT ", so nothing was changed. To go back to the older "
+                          "version all the same, start this setup by itself (without /S or /update) and choose it in its window.",
+                      ar::kExitNewerInstalled);
     // Over Audio Router (its old name, up to 0.2.8): its choices are offered
     // here; they are copied over only once the install has gone through (a
     // setup cancelled here must not leave a snapshot behind: review 2026-12-12).
@@ -1559,7 +1744,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     HWND hwnd = CreateWindowW(kClass, a.uninstall ? L"Remove " AR_NAME_W : AR_NAME_W L" setup",
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, (wa.left + wa.right - w) / 2,
                               (wa.top + wa.bottom - h) / 2, w, h, nullptr, nullptr, inst, nullptr);
-    if (!CreateDevice(hwnd)) return 1;
+    if (!CreateDevice(hwnd)) {
+        SetupLog({"FAILED: the setup's window could not be made (Direct3D); nothing was changed"});
+        return 1;
+    }
     g_hwnd = hwnd;
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
@@ -1649,6 +1837,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         a.code = workOk ? 0 : 1;
         WriteSetupLog(a, workOk);
     }
+    // (A run that was closed on its first pages is told apart from one that broke off.)
+    if (!workDone.load()) SetupLog({"closed before anything was changed"});
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

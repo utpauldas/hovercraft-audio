@@ -23,6 +23,11 @@
 
 namespace ar {
 
+// The frames the queue keeps: read once this many came in, and held at it from
+// then on (two periods, room for a whole packet, and the frames the
+// interpolation needs). packet: 0, or less than a period: a period.
+inline uint32_t DriftTarget(uint32_t period, uint32_t packet) { return 2 * period + std::max(packet, period) + 3; }
+
 class DriftBuffer {
 public:
     // packet: how many frames come in at once, when that is more than a period
@@ -101,7 +106,7 @@ public:
 
 private:
     double Frames() const { return ch_ ? static_cast<double>(buf_.size() / ch_) : 0.0; }
-    double Target() const { return 2.0 * period_ + packet_ + 3.0; }
+    double Target() const { return DriftTarget(period_, packet_); }
     bool Silence(float* const* out, bool count) {
         for (uint32_t k = 0; k < ch_; ++k) std::memset(out[k], 0, period_ * sizeof(float));
         if (count) ++starved_;
@@ -115,6 +120,30 @@ private:
     bool primed_ = false;
     uint64_t starved_ = 0, dropped_ = 0;
 };
+
+// ---------------------------------------------------------------------------
+// What Windows sound adds to the latency an app is told, in frames on top of
+// the one buffer the driver counts itself (Device::InLatency / OutLatency).
+// Apps were told Windows' own figure alone (GetStreamLatency: 0 on every device
+// looked at), so a microphone recorded in Live on Windows sound landed 15 to 40
+// ms late against the track (audit of 1.2.0, DEV-1).
+
+// The input, which goes through the queue above. When a period is read, its
+// first frame is DriftTarget frames behind the newest one queued (one period
+// of that is the buffer the driver counts), and the newest one queued is half
+// a packet old on average, as packets come in whole.
+// 1203 frames (25 ms) at a period and packet of 480; 851 (18 ms) at 128 / 480.
+// streamLatency: Windows' own figure for the microphone, in frames.
+inline uint32_t DriftInLatency(uint32_t period, uint32_t packet, uint32_t streamLatency = 0) {
+    return DriftTarget(period, packet) - period + (packet ? packet : period) / 2 + streamLatency;
+}
+
+// The output, shared mode: a period written is not the next one Windows plays.
+// One period is queued before the start and stays ahead of every period
+// written since (Windows takes one period at each pass of its engine), so
+// that much comes on top of Windows' own figure. (Exclusive mode: Windows'
+// figure is that one buffer already: left as it is.)
+inline uint32_t SharedOutLatency(uint32_t period, uint32_t streamLatency) { return period + streamLatency; }
 
 // Whether an input that came in has stopped coming (Windows sound's
 // microphone, read on the speakers' tick). A USB microphone unplugged while the

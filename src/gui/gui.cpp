@@ -9,8 +9,9 @@
 // Spotify...: two outputs, "sound:<program>" in routes). A cable goes from an
 // output to an input. Connect by dragging from one port to
 // another, or by choosing ports (Ctrl adds more) and pressing Connect. A cable
-// pressed turns blue; its level is set at the bottom. Boxes are dragged by
-// their title and stay where they were put.
+// pressed is drawn thick; its level is set at the bottom. Boxes are dragged
+// (anywhere off their ports) and stay where they were put; a double-click on
+// one gives it a name of the user's own, which only the window shows.
 //
 // The window is how Hovercraft Audio starts (its icon on the desktop and in the
 // Start menu opens it): when no router answers, it starts one (hovercraft_audio.exe
@@ -22,6 +23,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <shellapi.h>
+#include <shlobj.h>  // (SHGetFolderPathW: Windows' Fonts folder)
 
 #include <algorithm>
 #include <cmath>
@@ -628,7 +630,7 @@ struct Graph {
 using ar::RoutesText;
 
 // ---------------------------------------------------------------------------
-// Settings file: theme, where every box is, the view.
+// Settings file: the look, where every box is and what it is called, the view.
 
 std::wstring ExeDir() {
     wchar_t path[MAX_PATH];
@@ -638,6 +640,13 @@ std::wstring ExeDir() {
 }
 
 std::map<std::string, ImVec2> g_saved;  // box key -> position
+// box key -> the name the user gave it (owner, 2026-12-23): shown in the place
+// of its real name, by the window only. Routes, presets, the router and the
+// Log never see it (gui_logic.h: a box's own name).
+std::map<std::string, std::string> g_names;
+// The name a box goes by in the window: wherever the window itself names a box
+// (its title, the chosen cable's row, tooltips, menus), so the user meets one name.
+std::string BoxName(const Box& b) { return ar::gui::ShownBoxName(g_names, b.key, b.title); }
 std::vector<ar::gui::Link> g_links;      // cable links (owner, 2026-12-20): also in undo steps and presets
 // What Windows calls the programs whose sound is a box ("chrome" -> "Google
 // Chrome"), as "sounds" said last: the hint names the app as the Volume mixer
@@ -693,15 +702,16 @@ void SaveIni() {
     f << "view\t" << g_pan.x << "\t" << g_pan.y << "\t" << g_zoom << "\n";
     f << "layout\t3\n";  // (boxes placed by hand from 1.1.0 on: LoadIni)
     for (const auto& [k, p] : g_saved) f << "box\t" << k << "\t" << p.x << "\t" << p.y << "\n";
+    for (const auto& [k, n] : g_names) f << ar::gui::BoxNameLine(k, n) << "\n";  // ("name\t<key>\t<the user's name for the box>")
     if (g_logSeenPid) f << "logseen\t" << g_logSeenPid << "\t" << g_logSeenSeq << "\n";
     for (const auto& [exe, title] : g_soundTitles) f << "soundtitle\t" << exe << "\t" << title << "\n";
     std::istringstream links(ar::gui::LinksText(g_links));
-    for (std::string l; std::getline(links, l);) f << l.substr(2) << "\n";  // ("link\t...": the "# " left out)
+    for (std::string l; std::getline(links, l);) f << l.substr(2) << "\n";  // ("link\t...", "linkown\t...": the "# " left out)
 }
 
 void LoadIni() {
     std::ifstream f{IniPath()};
-    std::string line;
+    std::string line, links, key, name;
     int layout = 1;
     while (std::getline(f, line)) {
         std::vector<std::string> v;
@@ -713,10 +723,10 @@ void LoadIni() {
             g_pan = ImVec2(std::strtof(v[1].c_str(), nullptr), std::strtof(v[2].c_str(), nullptr));
             g_zoom = std::clamp(std::strtof(v[3].c_str(), nullptr), ar::gui::kZoomMin, ar::gui::kZoomMax);
         }
-        if (!v.empty() && v[0] == "link") {
-            const auto l = ar::gui::ParseLinks("# " + line);
-            g_links.insert(g_links.end(), l.begin(), l.end());
-        }
+        // A link, and after it its cables' own levels (audit of 1.2.0, GUI-1): read
+        // together below. An ini of 1.2.0 or older has no "linkown" lines.
+        if (!v.empty() && (v[0] == "link" || v[0] == "linkown")) links += "# " + line + "\n";
+        if (ar::gui::ParseBoxNameLine(line, key, name)) g_names[key] = name;
         if (v.size() == 4 && v[0] == "box")
             g_saved[v[1]] = ImVec2(std::strtof(v[2].c_str(), nullptr), std::strtof(v[3].c_str(), nullptr));
         if (v.size() == 2 && v[0] == "layout") layout = std::atoi(v[1].c_str());
@@ -727,6 +737,8 @@ void LoadIni() {
         }
         if (v.size() == 3 && v[0] == "soundtitle" && !v[1].empty() && !v[2].empty()) g_soundTitles[v[1]] = v[2];
     }
+    const std::vector<ar::gui::Link> read = ar::gui::ParseLinks(links);
+    g_links.insert(g_links.end(), read.begin(), read.end());
     g_zoom = ar::gui::StartZoom(g_zoom);  // (opens readable: kStartZoom)
     // Boxes placed by hand before 1.1.0 belonged to the old order (the device
     // boxes now keep to the window's corners, the apps go between): forgotten
@@ -816,7 +828,14 @@ struct Ui {
     int menuCable = -1;       // the cable the right-click menu is about
     PortRef menuPort;         // ...or the port
     bool menuOnPort = false;
-    std::string menuBox;      // ...or a sound box (its key), pressed off its ports
+    std::string menuBox;      // ...or a box (its key), pressed off its ports
+    // A box's name being typed (owner, 2026-12-23): the box (its key; empty: none),
+    // what is typed, whether the field is to open now, and where it was last drawn
+    // (its app may close meanwhile: the field stays, the name is kept for its return).
+    std::string renameBox;
+    char renameText[ar::gui::kBoxNameMax * 4 + 1] = "";
+    bool renameOpen = false;
+    ImVec2 renameAt;
     std::vector<ar::gui::SoundApp> soundApps;  // what "sounds" listed when App sound was pressed
     std::string dragBox;
     ImVec2 dragBoxFrom;  // where that box stood when pressed
@@ -1205,6 +1224,10 @@ void ClearPicks(Ui& ui);  // (below)
 
 void Refresh(Ui& ui) {
     Refresh(ui.s);
+    // The linked cables' own levels, kept with the links, agree with the routes
+    // the router has (audit of 1.2.0, GUI-1): worked out for links of 1.2.0 or
+    // older, and again where the routes were changed from outside the window.
+    if (ui.s.up && ar::gui::SyncOwnLevels(g_links, ui.s.routes)) SaveIni();
     // Off: nothing chosen stays chosen (cables cannot change until it is on).
     if (ui.wasUp && !ui.s.up) ClearPicks(ui);
     ui.wasUp = ui.s.up;
@@ -1435,8 +1458,17 @@ float CableGain(const Ui& ui, const Cable& c) {
 // Links the chosen cables (owner, 2026-12-20): each keeps its level as its own
 // level, on a route of its own, and the new link starts at 0 dB. A cable
 // already in a link leaves that one.
-void LinkCables(Ui& ui, const std::vector<Cable>& chosen) {
-    if (chosen.size() < 2) return;
+void LinkCables(Ui& ui, const std::vector<Cable>& drawn) {
+    // One for each cable the router tells apart: the cables of two copies of one
+    // program are one route, and linked as drawn that route was written twice
+    // and played twice as loud (audit of 1.2.0, GUI-7).
+    const std::vector<Cable> chosen = ar::gui::DistinctCables(ui.g.boxes, drawn);
+    if (chosen.size() < 2) {
+        if (drawn.size() >= 2)
+            ui.message = "These are one cable to Hovercraft Audio (two copies of one program share their cables): "
+                         "choose two or more to link.";
+        return;
+    }
     std::vector<std::string> keys;
     std::vector<float> gains;
     for (const Cable& c : chosen) {
@@ -1446,6 +1478,7 @@ void LinkCables(Ui& ui, const std::vector<Cable>& chosen) {
     std::vector<ar::gui::Link> links = ar::gui::WithoutMembers(g_links, keys);
     ar::gui::Link l;
     l.members = keys;
+    l.own = gains;  // (kept with the link from now on: audit of 1.2.0, GUI-1)
     links.push_back(l);
     std::string msg = "Linked " + std::to_string(chosen.size()) + " cables: Link " + std::to_string(links.size()) +
                       " is at the bottom, beside Save preset. Each cable keeps its own level too.";
@@ -1456,7 +1489,9 @@ void LinkCables(Ui& ui, const std::vector<Cable>& chosen) {
     Apply(ui, ar::gui::WithOwnLevels(ui.g.boxes, ui.s.routes, chosen, gains), msg, &links);
 }
 
-// A link's level moved: every cable of it plays at its own level plus the link's.
+// A link's level moved: every cable of it plays at its own level plus the link's
+// (within the slider: -60 to +12 dB). Its own level stays as it is, kept with
+// the link, so the link moved back gives every cable the level it had.
 void SetLinkLevel(Ui& ui, size_t i, float db) {
     if (i >= g_links.size()) return;
     std::vector<ar::gui::Link> links = g_links;
@@ -1670,6 +1705,45 @@ void SoundMenuItems(Ui& ui, const Box& b) {
 }
 
 // ---------------------------------------------------------------------------
+// A box's own name (owner, 2026-12-23; the rules are in gui_logic.h)
+
+// The box's name becomes a field holding the name it shows (Canvas draws it).
+void StartRename(Ui& ui, const std::string& key) {
+    const Box* b = ui.g.Find(key);
+    if (!b) return;
+    const std::string shown = BoxName(*b);
+    ui.renameBox = key;
+    std::snprintf(ui.renameText, sizeof ui.renameText, "%s", shown.substr(0, ar::gui::Utf8Prefix(shown, ar::gui::kBoxNameMax)).c_str());
+    ui.renameOpen = true;
+}
+
+// What was typed is the box's name from now on; nothing typed, or its real
+// name, and it shows its real name again.
+void KeepRename(Ui& ui) {
+    if (ui.renameBox.empty()) return;
+    const std::string key = ui.renameBox;
+    ui.renameBox.clear();
+    const Box* b = ui.g.Find(key);  // (its app may have closed meanwhile: the name waits for it)
+    const std::string real = b ? b->title : std::string();
+    const std::string name = ar::gui::BoxNameToKeep(ui.renameText, real);
+    const auto had = g_names.find(key);
+    if (name.empty() ? had == g_names.end() : (had != g_names.end() && had->second == name)) return;  // as it was
+    if (name.empty()) g_names.erase(key);
+    else g_names[key] = name;
+    SaveIni();
+    ui.message = ar::gui::RenameMessage(name, real);
+}
+
+// The field takes English letters, digits and signs only (typed or pasted:
+// ar::gui::BoxNameChar), and at most kBoxNameMax of them.
+int LimitBoxName(ImGuiInputTextCallbackData* d) {
+    if (d->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) return ar::gui::BoxNameChar(d->EventChar) ? 0 : 1;
+    const int keep = static_cast<int>(ar::gui::Utf8Prefix(std::string(d->Buf, static_cast<size_t>(d->BufTextLen)), ar::gui::kBoxNameMax));
+    if (keep < d->BufTextLen) d->DeleteChars(keep, d->BufTextLen - keep);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Drawing the graph
 
 struct View {
@@ -1808,11 +1882,12 @@ void Canvas(Ui& ui) {
             }
         }
     }
-    // A sound box off its ports: its own tooltip and right-click menu. (Only
-    // the key is kept: a change below reads the router again and makes the
-    // boxes anew.)
+    // A box off its ports: its own right-click menu (its name, its place), and
+    // for a sound box its own tooltip too. (Only the key is kept: a change below
+    // reads the router again and makes the boxes anew.)
+    const bool onBox = !onPort && !hoverBox.empty();
     bool onSoundBox = false;
-    if (!onPort && !hoverBox.empty())
+    if (onBox)
         if (const Box* hb = ui.g.Find(hoverBox)) onSoundBox = hb->sound;
     int hoverCable = -1;
     if (!onPort && hoverBox.empty()) {
@@ -1848,10 +1923,10 @@ void Canvas(Ui& ui) {
         ui.dragStart = mouse;
         ui.moved = false;
     }
-    if (hovered && off && (ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+    if (hovered && off && ((ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !onBox) ||
                            (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && (onPort || hoverCable >= 0)))) {
-        ui.message = kOffNoEdit;  // (boxes still move, the view still pans and zooms)
-    } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        ui.message = kOffNoEdit;  // (boxes still move and take a name, the view still pans and zooms)
+    } else if (hovered && !off && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
         ui.drag = Drag::Lasso;
         ui.dragStart = mouse;
         ui.moved = false;
@@ -1886,12 +1961,12 @@ void Canvas(Ui& ui) {
             } else {
                 ui.picked = {hoverPort};
             }
-        } else if (onTitle && !ctrl && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && g_saved.count(hoverBox)) {
-            // A double-click on the title: back to its own place (owner, 2026-12-22:
-            // a box dragged far away had no way back).
-            g_saved.erase(hoverBox);
-            SaveIni();
-            ui.message = "The box is back in its own place.";
+        } else if (!hoverBox.empty() && !ctrl && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            // A double-click on a box, off its ports: its name becomes a field to
+            // type its own name in (owner, 2026-12-23). "Back to its own place",
+            // which a double-click on the title was (owner, 2026-12-22), is in the
+            // box's right-click menu now.
+            StartRename(ui, hoverBox);
         } else if (!hoverBox.empty()) {
             ui.drag = Drag::Box;
             ui.dragBox = hoverBox;
@@ -1967,12 +2042,16 @@ void Canvas(Ui& ui) {
         ui.message = ui.multi.empty() ? "The line crossed no cable."
                                       : std::to_string(ui.multi.size()) + " cables chosen. Disconnect, Delete or right-click one of them.";
     }
-    // A right-click that did not move: the menu of the cable, port or sound box under it.
-    if (ui.rightDown && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !ui.moved && (hoverCable >= 0 || onPort || onSoundBox)) {
+    // A right-click that did not move: the menu of the cable, port or box under it.
+    // Off, a box still has its own (its name, its place): cables and ports have
+    // none, and no line was begun.
+    const bool boxMenuOff = hovered && off && onBox && ImGui::IsMouseReleased(ImGuiMouseButton_Right);
+    if (boxMenuOff ||
+        (ui.rightDown && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !ui.moved && (hoverCable >= 0 || onPort || onBox))) {
         ui.menuCable = hoverCable;
         ui.menuOnPort = onPort;
         ui.menuPort = hoverPort;
-        ui.menuBox = onSoundBox ? hoverBox : std::string();
+        ui.menuBox = onBox ? hoverBox : std::string();
         if (hoverCable >= 0 && !InMulti(ui, ui.g.cables[hoverCable])) {
             ClearPicks(ui);
             ui.cable = hoverCable;
@@ -2071,7 +2150,7 @@ void Canvas(Ui& ui) {
         if (!waits.empty()) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.55f);
         dl->AddRectFilled(a, z, U32(t.block), 5.0f * v.scale);
         dl->AddRect(a, z, U32(picked ? t.line : t.muted), 5.0f * v.scale, 0, picked ? 2.0f : 1.0f);
-        std::string title = b.title;
+        std::string title = BoxName(b);  // (the user's own name for it, when it has one)
         if (picked && ui.pickedBoxes.size() == 2) title = (ui.pickedBoxes[0] == b.key ? "1: " : "2: ") + title;
         dl->PushClipRect(a, ImVec2(z.x - 4.0f * v.scale, z.y), true);
         dl->AddText(ui.bold ? ui.bold : font, 13.5f * v.scale, ImVec2(a.x + 8.0f * v.scale, a.y + 4.0f * v.scale), U32(t.big),
@@ -2160,31 +2239,42 @@ void Canvas(Ui& ui) {
 
     // --- Tooltips (none while off: they tell how to connect)
     if (hovered && ui.drag == Drag::None && !off) {
+        // A box with a name of the user's own says its real name first (owner,
+        // 2026-12-23): Shown as "Mixer". Its real name: Ableton Live 12 Suite.
+        const auto renamed = [](const Box& b) {
+            return g_names.count(b.key) ? ar::gui::RenamedLine(BoxName(b), b.title) + "\n" : std::string();
+        };
         if (onPort) {
             const Box* b = ui.g.Find(hoverPort.box);
             int n = 0;
             for (const Cable& c : ui.g.cables) n += (hoverPort.send ? c.from == hoverPort : c.to == hoverPort) ? 1 : 0;
             ImGui::SetTooltip("%s  %s\n%d cable%s. Drag from here to a port on the other side to connect,\n"
                               "or press it (Ctrl adds more; or draw a box around several) and then Connect.",
-                              b ? b->title.c_str() : "", b ? PortName(*b, hoverPort.send, hoverPort.ch).c_str() : "", n,
+                              b ? BoxName(*b).c_str() : "", b ? PortName(*b, hoverPort.send, hoverPort.ch).c_str() : "", n,
                               n == 1 ? "" : "s");
         } else if (const Box* sb = onSoundBox ? ui.g.Find(hoverBox) : nullptr) {
             // The one thing to know is said where the box is (owner, 2026-12-12).
+            // (By the app's own name: Windows' Volume mixer lists it so.)
             const std::string name = SoundName(sb->app);
-            ImGui::SetTooltip("%s's own sound from Windows. %s\n%s\n%s\n"
-                              "Drag to move the box; right-click for the Volume mixer, or to remove it.",
-                              name.c_str(), ar::gui::SoundStateLong(sb->state).c_str(), ar::gui::SoundAlsoPlays(name).c_str(),
-                              ar::gui::SoundOnlyHere(name).c_str());
+            ImGui::SetTooltip("%s%s's own sound from Windows. %s\n%s\n%s\n"
+                              "Drag to move the box; double-click it to give it a name of your own.\n"
+                              "Right-click it for the Volume mixer, to remove it, to take that name away again,\n"
+                              "or to put the box back in its own place.",
+                              renamed(*sb).c_str(), name.c_str(), ar::gui::SoundStateLong(sb->state).c_str(),
+                              ar::gui::SoundAlsoPlays(name).c_str(), ar::gui::SoundOnlyHere(name).c_str());
         } else if (const Box* tb = onTitle ? ui.g.Find(hoverBox) : nullptr; tb && (tb->devIn || tb->devOut)) {
-            ImGui::SetTooltip("%s keeps to the middle of the window's %s side until you drag it: then it stays where you put it.\n"
-                              "Double-click its title to put it back.\n"
+            ImGui::SetTooltip("%s%s keeps to the middle of the window's %s side until you drag it: then it stays where you put it.\n"
+                              "Double-click the box to give it a name of your own. Right-click it to take that name away\n"
+                              "again, or to put the box back in its own place.\n"
                               "Press it, then Ctrl+press another box and Connect: the first one's outputs go into\n"
                               "the second one's inputs, channel by channel.",
-                              tb->title.c_str(), tb->devIn ? "left" : "right");
-        } else if (onTitle) {
-            ImGui::SetTooltip("Drag to move the box; double-click its title to put it back in its own place.\n"
+                              renamed(*tb).c_str(), BoxName(*tb).c_str(), tb->devIn ? "left" : "right");
+        } else if (tb) {
+            ImGui::SetTooltip("%sDrag to move the box; double-click it to give it a name of your own.\n"
+                              "Right-click it to take that name away again, or to put the box back in its own place.\n"
                               "Press it, then Ctrl+press another box and Connect: the first one's outputs go into\n"
-                              "the second one's inputs, channel by channel.");
+                              "the second one's inputs, channel by channel.",
+                              renamed(*tb).c_str());
         } else if (hoverCable >= 0 && hoverCable < static_cast<int>(ui.g.cables.size()) &&
                    ui.g.cables[hoverCable].route < static_cast<int>(ui.s.routes.size())) {
             // (Checked: a change earlier in this frame read the router again.)
@@ -2196,18 +2286,49 @@ void Canvas(Ui& ui) {
     if (ui.g.boxes.empty())
         dl->AddText(ImVec2(v.origin.x + 20, v.origin.y + 20), U32(t.hint), "No device and no apps yet.");
 
+    // (The faint look of "off" ends here: a box's menu and its name's field,
+    // which work while off too, are drawn as any other.)
+    ImGui::PopStyleVar();
+
     // --- The right-click menu
     if (ImGui::BeginPopup("canvas menu")) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();  // (Escape closes a menu too: laptop, 2026-12-12)
-        const Box* menuSound = ui.menuBox.empty() ? nullptr : ui.g.Find(ui.menuBox);
+        const Box* menuBox = ui.menuBox.empty() ? nullptr : ui.g.Find(ui.menuBox);
         if (!ui.menuBox.empty()) {
-            // A sound box (gone meanwhile: nothing to do but close).
-            if (menuSound) {
-                const Box b = *menuSound;  // (a copy: Remove reads the router again and makes the boxes anew)
-                ImGui::TextColored(Col(t.lit), "%s", b.title.c_str());
-                ImGui::TextColored(Col(t.hint), "%s", ar::gui::SoundStateLong(b.state).c_str());
+            // A box, pressed off its ports (gone meanwhile: nothing to do but close):
+            // its name and its place (owner, 2026-12-23), and a sound box's own items.
+            if (menuBox) {
+                const Box b = *menuBox;  // (a copy: Remove reads the router again and makes the boxes anew)
+                const bool named = g_names.count(b.key) > 0;
+                ImGui::TextColored(Col(t.lit), "%s", BoxName(b).c_str());
+                if (named) ImGui::TextColored(Col(t.hint), "Its real name: %s", b.title.c_str());
+                if (b.sound) ImGui::TextColored(Col(t.hint), "%s", ar::gui::SoundStateLong(b.state).c_str());
                 ImGui::Separator();
-                SoundMenuItems(ui, b);
+                if (ImGui::MenuItem("Rename...")) StartRename(ui, b.key);
+                ImGui::SetItemTooltip("Give this box a name of your own (a double-click on the box does the same).\n"
+                                      "Only the window shows it: cables, presets and the Log are as before.");
+                if (named) {
+                    if (ImGui::MenuItem("Use its real name")) {
+                        g_names.erase(b.key);
+                        SaveIni();
+                        ui.message = ar::gui::RenameMessage(std::string(), b.title);
+                    }
+                    ImGui::SetItemTooltip("Show \"%s\" on this box again.", b.title.c_str());
+                }
+                // (A double-click on the title before: owner, 2026-12-22, a box dragged far
+                // away had no way back.)
+                if (g_saved.count(b.key)) {
+                    if (ImGui::MenuItem("Back to its own place")) {
+                        g_saved.erase(b.key);
+                        SaveIni();
+                        ui.message = "The box is back in its own place.";
+                    }
+                    ImGui::SetItemTooltip("Where the window puts it by itself: you placed this box by hand.");
+                }
+                if (b.sound) {
+                    ImGui::Separator();
+                    SoundMenuItems(ui, b);
+                }
             } else {
                 ImGui::CloseCurrentPopup();
             }
@@ -2225,8 +2346,8 @@ void Canvas(Ui& ui) {
             const Cable c = ui.g.cables[ui.cable];
             const Box* sb = ui.g.Find(c.from.box);
             const Box* db = ui.g.Find(c.to.box);
-            ImGui::TextColored(Col(t.lit), "%s %s  \xE2\x86\x92  %s %s", sb ? sb->title.c_str() : "",
-                               sb ? PortName(*sb, true, c.from.ch).c_str() : "", db ? db->title.c_str() : "",
+            ImGui::TextColored(Col(t.lit), "%s %s  \xE2\x86\x92  %s %s", sb ? BoxName(*sb).c_str() : "",
+                               sb ? PortName(*sb, true, c.from.ch).c_str() : "", db ? BoxName(*db).c_str() : "",
                                db ? PortName(*db, false, c.to.ch).c_str() : "");
             ImGui::Separator();
             if (ImGui::MenuItem("Disconnect", "Delete")) DisconnectCables(ui, {c});
@@ -2255,7 +2376,7 @@ void Canvas(Ui& ui) {
                 if (ui.menuPort.send ? c.from == ui.menuPort : c.to == ui.menuPort) mine.push_back(c);
             const Box* b = ui.g.Find(ui.menuPort.box);
             const Box soundBox = b && b->sound ? *b : Box();  // (a copy: a disconnect makes the boxes anew)
-            ImGui::TextColored(Col(t.lit), "%s %s", b ? b->title.c_str() : "",
+            ImGui::TextColored(Col(t.lit), "%s %s", b ? BoxName(*b).c_str() : "",
                                b ? PortName(*b, ui.menuPort.send, ui.menuPort.ch).c_str() : "");
             ImGui::Separator();
             const std::string label = "Disconnect all its cables (" + std::to_string(mine.size()) + ")";
@@ -2267,7 +2388,59 @@ void Canvas(Ui& ui) {
         }
         ImGui::EndPopup();
     }
-    ImGui::PopStyleVar();
+
+    // --- A box's name being typed (owner, 2026-12-23): a field in the place of
+    // its title, holding the name it shows, all of it chosen. Enter keeps what
+    // is typed, and so does a click anywhere else; Escape leaves the name as it
+    // was. It is a menu of its own to Dear ImGui, so while it has the caret no
+    // key reaches the cables (Keys) and no press begins a drag: the cables'
+    // area is not under the mouse then. The router is read on as ever (the
+    // level's box stops that: audit of 1.2.0, GUI-6).
+    if (ui.renameOpen) ImGui::OpenPopup("box name");
+    if (!ui.renameBox.empty()) {
+        const float fontPxBase = std::max(13.5f * g_zoom, 13.0f);  // the title's size; never too small to read
+        const ImVec2 pad(6.0f * ui.dpi, 3.0f * ui.dpi);
+        // As wide as the title's room in the box; zoomed far out, still wide enough to type in.
+        const float w = std::max((kBoxW - 16.0f) * v.scale + 2.0f * pad.x, 150.0f * ui.dpi);
+        const float h = fontPxBase * ui.dpi + 2.0f * pad.y;
+        if (const Box* rb = ui.g.Find(ui.renameBox)) {
+            const ImVec2 a = v.ToScreen(rb->pos);
+            ui.renameAt = ImVec2(a.x + 8.0f * v.scale - pad.x, a.y + 4.0f * v.scale - pad.y);
+        }
+        // Within the cables' area, also when the box's title is out of sight
+        // (a tall box double-clicked near its bottom).
+        const ImVec2 lo = v.origin, hi(v.origin.x + ui.canvasSize.x, v.origin.y + ui.canvasSize.y);
+        ImGui::SetNextWindowPos(ImVec2(std::floor(std::clamp(ui.renameAt.x, lo.x, std::max(lo.x, hi.x - w))),
+                                       std::floor(std::clamp(ui.renameAt.y, lo.y, std::max(lo.y, hi.y - h)))));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+        const bool open = ImGui::BeginPopup("box name", ImGuiWindowFlags_NoMove);
+        ImGui::PopStyleVar(3);
+        if (open) {
+            ImGui::PushFont(ui.bold, fontPxBase);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, pad);
+            ImGui::SetNextItemWidth(w);
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            const bool enter = ImGui::InputText("##boxname", ui.renameText, sizeof ui.renameText,
+                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll |
+                                                    ImGuiInputTextFlags_CallbackEdit | ImGuiInputTextFlags_CallbackCharFilter,
+                                                LimitBoxName);
+            ImGui::PopStyleVar();
+            ImGui::PopFont();
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                ui.renameBox.clear();  // (the name as it was)
+                ImGui::CloseCurrentPopup();
+            } else if (enter) {
+                KeepRename(ui);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        } else if (!ui.renameOpen) {
+            KeepRename(ui);  // (closed by a click elsewhere: kept)
+        }
+    }
+    ui.renameOpen = false;
     ImGui::EndChild();
 }
 
@@ -2330,9 +2503,11 @@ void UpdatePanel(Ui& ui) {
             ImGui::TextWrapped("Checking the file's fingerprint...");
         } else if (u.job == "starting" || u.job == "started") {
             ImGui::TextColored(Col(t.lit), "The setup is starting.");
-            ImGui::TextWrapped("Say \"Yes\" when Windows asks. It installs Hovercraft Audio %s keeping every cable, preset and "
+            // (Windows asks only when Hovercraft Audio runs as the user, not as
+            // administrator: audit of 1.2.0, UPD-5. It said "when Windows asks".)
+            ImGui::TextWrapped("%s It installs Hovercraft Audio %s keeping every cable, preset and "
                                "setting, and starts it again; this window closes meanwhile.",
-                               u.latest.c_str());
+                               ar::gui::kUpdateIfAsked, u.latest.c_str());
         } else if (u.job == "error") {
             ImGui::PushStyleColor(ImGuiCol_Text, Col(Red()));
             ImGui::TextWrapped("The update did not go through: %s", u.error.c_str());
@@ -2344,12 +2519,12 @@ void UpdatePanel(Ui& ui) {
                 ImGui::TextColored(Col(t.lit), "Hovercraft Audio %s is out.", u.latest.c_str());
                 if (u.canInstall) {
                     ImGui::TextWrapped("Update downloads its setup (%.1f MB), checks its fingerprint, and installs it "
-                                       "keeping every cable, preset and setting. Windows asks \"Yes\" once. Apps on "
+                                       "keeping every cable, preset and setting. %s Apps on "
                                        "Hovercraft Audio are silent for a few seconds while it restarts, then play on; "
                                        "they get the new driver when they are started again.",
-                                       u.size / 1048576.0);
+                                       u.size / 1048576.0, ar::gui::kUpdateMayAsk);
                     if (Pill(u.job == "error" ? "Try again" : "Update now", true, "Download the new version and install it.")) {
-                        // The router starts the setup: its window and Windows' "Yes" may come to the front.
+                        // The router starts the setup: its window, and Windows' question if it asks, may come to the front.
                         if (ui.s.routerPid) AllowSetForegroundWindow(ui.s.routerPid);
                         const std::string r = Call("update install");
                         ui.message = r.rfind("ok", 0) == 0 ? "Downloading the update..."
@@ -2587,6 +2762,11 @@ void AboutPopup(Ui& ui) {
                        "fonts ProggyClean (MIT licence, Copyright (c) 2004, 2005 Tristan Grimmer) and ProggyForever (MIT "
                        "licence, Copyright (c) 2026 Disco Hello, Copyright (c) 2019, 2023 Tristan Grimmer), and Sean "
                        "Barrett's stb_truetype, stb_rect_pack and stb_textedit (public domain).");
+    // (Inside every program and the driver, which are linked statically: named
+    // here too, their notices with the program, audit of 1.2.0, BLD-11.)
+    ImGui::TextWrapped("The mingw-w64 runtime (the mingw-w64 project's own permissive licences) and LLVM's runtime libraries "
+                       "libc++, libc++abi, libunwind and compiler-rt (Apache License 2.0 with LLVM Exceptions), which are "
+                       "inside each program: their notices are in THIRD-PARTY.md, with the program.");
     ImGui::TextWrapped("Steinberg ASIO SDK 2.3.4 (the driver), under its GPL version 3 option.");
     ImGui::TextColored(Col(t.hint), "ASIO is a registered trademark of Steinberg Media Technologies GmbH.");
     ImGui::Spacing();
@@ -2938,10 +3118,14 @@ void Toolbar(Ui& ui) {
         };
         const float lpx = 10.5f * ui.dpi, lsp = lpx * 0.14f, vpx = 16.0f * ui.dpi, dotW = 14.0f * ui.dpi;
         const float gap = 26.0f * ui.dpi, h = ImGui::GetFrameHeight();
+        // (The regular font when Windows has no Segoe UI Semibold: used without
+        // looking, the window ended here as soon as the router answered: audit of
+        // 1.2.0, GUI-3.)
+        ImFont* const valueFont = ui.bold ? ui.bold : ImGui::GetFont();
         float widths[4], total = 0.0f;
         for (int i = 0; i < 4; ++i) {
             const Stat& st = stats[i];
-            const float vw = ui.bold->CalcTextSizeA(vpx, FLT_MAX, 0.0f, st.value.c_str()).x + (st.dot ? dotW : 0.0f);
+            const float vw = valueFont->CalcTextSizeA(vpx, FLT_MAX, 0.0f, st.value.c_str()).x + (st.dot ? dotW : 0.0f);
             widths[i] = std::max(CapsW(Upper(st.label), lpx, lsp), vw);
             total += widths[i] + (i ? gap : 0.0f);
         }
@@ -2966,7 +3150,7 @@ void Toolbar(Ui& ui) {
                 dl->AddCircleFilled(c, 3.5f * ui.dpi, U32(t.text));
                 vx += dotW;
             }
-            dl->AddText(ui.bold, vpx, ImVec2(vx, vy), U32(st.colour), st.value.c_str());
+            dl->AddText(valueFont, vpx, ImVec2(vx, vy), U32(st.colour), st.value.c_str());
         }
     }
 
@@ -3086,23 +3270,32 @@ void BottomBar(Ui& ui) {
         const ar::Route r = known ? ui.s.routes[c.route] : ar::Route();
         const Box* sb = ui.g.Find(c.from.box);
         const Box* db = ui.g.Find(c.to.box);
-        const std::string ends = (sb ? sb->title + " " + PortName(*sb, true, c.from.ch) : std::string()) + "  \xE2\x86\x92  " +
-                                 (db ? db->title + " " + PortName(*db, false, c.to.ch) : std::string());
+        const std::string ends = (sb ? BoxName(*sb) + " " + PortName(*sb, true, c.from.ch) : std::string()) + "  \xE2\x86\x92  " +
+                                 (db ? BoxName(*db) + " " + PortName(*db, false, c.to.ch) : std::string());
         int n = 0;
         for (const Cable& x : ui.g.cables) n += x.route == c.route ? 1 : 0;
         ImGui::TextColored(Col(t.lit), "%s", ends.c_str());
         ImGui::SameLine();
-        // A linked cable: the slider is its own level, the link adds to it.
-        const int li = ar::gui::LinkOf(g_links, ar::gui::CableKey(ui.g.boxes, c));
+        // A linked cable: the slider is its own level, the link adds to it. The
+        // own level is the one kept with the link (audit of 1.2.0, GUI-1: shown
+        // as the route's level less the link's, it was wrong as soon as their
+        // sum had met the slider's end).
+        const std::string cableKey = ar::gui::CableKey(ui.g.boxes, c);
+        const int li = ar::gui::LinkOf(g_links, cableKey);
         const float linkDb = li >= 0 ? g_links[static_cast<size_t>(li)].gainDb : 0.0f;
-        if (!wasEditing) ui.level = r.gainDb - linkDb;
+        if (!wasEditing) ui.level = li >= 0 ? ar::gui::OwnLevel(g_links[static_cast<size_t>(li)], cableKey, r.gainDb) : r.gainDb;
         // A route with a '*' is the level for every app it matches, not "this
         // cable" (1.0.0 bug round, 2026-12-13).
         std::string tip = ar::gui::LevelTip(r, n);
         if (li >= 0) {
-            char lt[200];
-            std::snprintf(lt, sizeof lt, "This cable's own level. Link %d adds %.1f dB to it: it plays at %.1f dB.\n", li + 1, linkDb,
-                          r.gainDb);
+            // (The sum is kept within the slider: said, so the three numbers add up.)
+            const float sum = ui.level + linkDb;
+            char lt[240];
+            std::snprintf(lt, sizeof lt, "This cable's own level. Link %d adds %.1f dB to it: it plays at %.1f dB%s.\n", li + 1, linkDb,
+                          r.gainDb,
+                          sum < ar::gui::kLevelMin - 0.05f   ? ", the lowest a cable goes"
+                          : sum > ar::gui::kLevelMax + 0.05f ? ", the highest a cable goes"
+                                                             : "");
             tip = lt + std::string(ar::gui::kLevelHow);
         }
         const LevelResult lv = LevelControl("level", &ui.level, 220.0f * ui.dpi, tip.c_str());
@@ -3110,8 +3303,12 @@ void BottomBar(Ui& ui) {
         if (lv.apply && known) {
             std::vector<ar::Route> routes = ui.s.routes;
             routes[c.route].gainDb = ar::gui::LevelToSend(ui.level + linkDb);
+            // A linked cable's own level is kept as it was set, also where the sum
+            // sent is held at the slider's end (audit of 1.2.0, GUI-1).
+            std::vector<ar::gui::Link> links = g_links;
+            if (li >= 0) ar::gui::SetOwnLevel(links[static_cast<size_t>(li)], cableKey, ar::gui::LevelToSend(ui.level));
             // (The slider shows it: the route stays in this row.)
-            if (Apply(ui, routes, "Level set.")) ui.messageSeen = ui.message.seq;
+            if (Apply(ui, routes, "Level set.", li >= 0 ? &links : nullptr)) ui.messageSeen = ui.message.seq;
         }
         ImGui::SameLine();
         if (Pill("Disconnect", false, "Take out this cable (Delete).")) DisconnectCables(ui, {c});
@@ -3564,15 +3761,33 @@ void ApplyScale(float dpi) {
     style.FontSizeBase = 15.0f;
 }
 
+// Where a font of Windows is: its Fonts folder as Windows itself names it, or
+// "Fonts" in Windows' own folder (gui_logic.h FontFile). Segoe UI's two files
+// were looked for in "C:\Windows\Fonts" as written here: with Windows on
+// another drive neither was found (audit of 1.2.0, GUI-3).
+std::wstring WindowsFontFile(const wchar_t* name) {
+    wchar_t fonts[MAX_PATH] = L"", windows[MAX_PATH] = L"";
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_FONTS, nullptr, SHGFP_TYPE_CURRENT, fonts))) fonts[0] = 0;
+    const UINT n = GetWindowsDirectoryW(windows, MAX_PATH);
+    if (!n || n >= MAX_PATH) windows[0] = 0;
+    return ar::gui::FontFile(fonts, windows, name);
+}
+
+// One of Windows' own fonts for the window's writing; null when Windows does
+// not have it (whoever uses the font then takes another: see ui.bold).
+ImFont* AddWindowsFont(ImFontAtlas* atlas, const wchar_t* name) {
+    const std::wstring path = WindowsFontFile(name);
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
+    return atlas->AddFontFromFileTTF(Utf8(path).c_str());
+}
+
 // A font of Windows' Fonts folder, mapped into memory (read as needed, copy on
 // write); Dear ImGui reads it for as long as the window is open. Read into
 // memory, the Chinese, Japanese and Korean fonts took about 47 MB, and twice:
 // for the regular and the bold font (1.0.0 bug round, 2026-12-13).
 void* MapFontFile(const wchar_t* name, int& size) {
-    wchar_t dir[MAX_PATH];
-    const UINT n = GetWindowsDirectoryW(dir, MAX_PATH);
-    if (!n || n >= MAX_PATH) return nullptr;
-    const std::wstring path = std::wstring(dir) + L"\\Fonts\\" + name;
+    const std::wstring path = WindowsFontFile(name);
+    if (path.empty()) return nullptr;
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return nullptr;
@@ -3636,7 +3851,14 @@ void ReleaseTarget() {
     }
 }
 
-bool CreateDevice(HWND hwnd) {
+void DestroyDevice();  // (below)
+
+// anyFailure: the software device (WARP) whenever the graphics card's cannot
+// be made, not only when Direct3D says the card is not supported: as the
+// window opens (audit of 1.2.0, GUI-10: a driver broken or in the middle of an
+// update gave other errors, and the window ended without a word). Not after a
+// device loss in a long session: there the card's own device is waited for.
+bool CreateDevice(HWND hwnd, bool anyFailure = false) {
     DXGI_SWAP_CHAIN_DESC sd{};
     sd.BufferCount = 2;
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3649,9 +3871,11 @@ bool CreateDevice(HWND hwnd) {
     D3D_FEATURE_LEVEL got;
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
                                                &sd, &g_swap, &g_dev, &got, &g_ctx);
-    if (hr == DXGI_ERROR_UNSUPPORTED)
+    if (hr == DXGI_ERROR_UNSUPPORTED || (anyFailure && FAILED(hr))) {
+        DestroyDevice();  // (whatever part of the first try was made)
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &sd,
                                            &g_swap, &g_dev, &got, &g_ctx);
+    }
     if (FAILED(hr)) return false;
     return CreateTarget();
 }
@@ -3748,8 +3972,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     }
     HANDLE single = nullptr;
     if (!g_seen.on) {
-        single = CreateMutexW(nullptr, TRUE, L"Local\\" AR_ID_W L".Gui");
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // Made so that a window run as administrator and a normal one find each
+        // other, as the router's own is (review, 2026-12-12): opened by the "ASIO
+        // settings" button of an app run as administrator, the window's mutex
+        // answered the desktop icon "access denied", and a second window opened on
+        // the same router and the same settings file (audit of 1.2.0, GAP-5).
+        single = CreateMutexW(ar::SharedObjectSecurity(), TRUE, L"Local\\" AR_ID_W L".Gui");
+        const DWORD made = GetLastError();
+        if (made == ERROR_ALREADY_EXISTS || (!single && made == ERROR_ACCESS_DENIED)) {
             // The icon pressed while the window is open: it still starts Audio
             // Router if it is off (the open window then shows it coming up).
             std::string reply;
@@ -3790,8 +4020,32 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     HWND hwnd = CreateWindowW(kClass, AR_NAME_W, WS_OVERLAPPEDWINDOW, winX, winY, winW, winH, nullptr, nullptr, inst, nullptr);
     g_hwnd = hwnd;
     TitleBarLook();
-    if (!CreateDevice(hwnd)) {
+    if (!hwnd || !CreateDevice(hwnd, true)) {
+        // Windows gave no way to draw, not on the graphics card and not in
+        // software: said, and Hovercraft Audio itself still started, as its icon
+        // always does (audit of 1.2.0, GUI-10: the icon did nothing at all, with
+        // no word, and no cables ran). Not for the layout check, which nobody watches.
         DestroyDevice();
+        if (single) {  // (the icon pressed again says it again: no window is there to bring forward)
+            ReleaseMutex(single);
+            CloseHandle(single);
+        }
+        if (!g_seen.on) {
+            std::string reply;
+            const bool there = fromDriver || ar::PipeCall("status", reply, 600) || RouterProcessThere();
+            const bool started = !there && StartRouter() == 0;
+            const std::wstring said =
+                std::wstring(L"The window of " AR_NAME_W L" could not open: Windows did not start Direct3D 11, which draws it "
+                             L"(not on the graphics card, and not in software).\n\n"
+                             L"Restarting the computer, or updating the graphics driver, usually puts this right.\n\n") +
+                (started                ? L"Hovercraft Audio itself is started, with the cables it had: its icon is by the clock."
+                 : there && !fromDriver ? L"Hovercraft Audio itself is running, with the cables it had: its icon is by the clock."
+                                        : L"Apps on Hovercraft Audio play on as they did.");
+            // (Before the window is destroyed: that posts the "quit" message, which
+            // would close this box at once.)
+            MessageBoxW(nullptr, said.c_str(), AR_NAME_W, MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        }
+        if (hwnd) DestroyWindow(hwnd);
         UnregisterClassW(kClass, inst);
         return 1;
     }
@@ -3807,12 +4061,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     ApplyScale(dpi);
     Ui ui;
     ui.dpi = dpi;
-    ImFont* regular = GetFileAttributesW(L"C:\\Windows\\Fonts\\segoeui.ttf") != INVALID_FILE_ATTRIBUTES
-                          ? io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf")
-                          : nullptr;
-    ui.bold = GetFileAttributesW(L"C:\\Windows\\Fonts\\seguisb.ttf") != INVALID_FILE_ATTRIBUTES
-                  ? io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\seguisb.ttf")
-                  : nullptr;
+    // Segoe UI and its Semibold, from wherever Windows keeps its fonts (audit of
+    // 1.2.0, GUI-3). Without the bold one, whatever is written in bold takes the
+    // regular font.
+    ImFont* regular = AddWindowsFont(io.Fonts, L"segoeui.ttf");
+    ui.bold = AddWindowsFont(io.Fonts, L"seguisb.ttf");
     // Bengali, Chinese, Japanese, Korean... (a preset's name, an app's) where
     // Segoe UI has no letter for them, in both fonts (1.0.0 bug round, 2026-12-13).
     MergeFallbackFonts(io.Fonts, regular, ui.bold);

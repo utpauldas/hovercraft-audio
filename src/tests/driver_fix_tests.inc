@@ -189,4 +189,129 @@
         for (long c = 0; c < ar::kIntegerAppChannels; ++c) names.push_back(ar::ChannelName(false, c, true));
         CHECK(std::is_sorted(names.begin(), names.end()));
     }
+
+    // ----- The audit of 1.2.0 (2026-12-23) -----
+
+    // DRV-1: an app on the router that does not restart when asked plays on once
+    // the router runs at its buffers' rate and size again (it stayed silent for
+    // good); while the router runs at another format it does not.
+    {
+        CHECK(ar::FitsBuffers(48000, 256, 48000, 256));
+        CHECK(!ar::FitsBuffers(48000, 480, 48000, 256));  // Windows sound stands in: another buffer
+        CHECK(!ar::FitsBuffers(44100, 256, 48000, 256));  // another rate
+        CHECK(!ar::FitsBuffers(0, 0, 0, 0));              // nothing known: never
+        CHECK(!ar::FitsBuffers(48000, 256, 0, 256) && !ar::FitsBuffers(48000, 256, 48000, 0));
+        // A router buffer past the largest counts as the largest (as createBuffers takes it).
+        const uint32_t most = static_cast<uint32_t>(ar::kMaxFrames);
+        CHECK(ar::FitsBuffers(48000, most + 100, 48000, most));
+    }
+
+    // DRV-3: a restart request sent a moment later goes through a gate. Closed
+    // (the app let go of its buffers or of the driver), nothing is called any
+    // more; a call under way on another thread is waited for, one on this very
+    // thread (the app closes from inside our call) is not.
+    {
+        ar::CallGate g;
+        CHECK(g.Enter());   // open: the call may be made
+        g.Leave();
+        CHECK(g.Close(0));  // none under way: closed at once
+        CHECK(!g.Enter());  // ...and no call through it from then on
+        CHECK(!g.Enter());
+
+        ar::CallGate inside;
+        CHECK(inside.Enter());
+        CHECK(inside.Close(0));  // closed from inside the call: no waiting for itself
+        inside.Leave();
+        CHECK(!inside.Enter());
+
+        ar::CallGate busy;
+        CHECK(busy.Enter());  // this thread is inside the app's callback
+        std::atomic<int> step{0};
+        bool shortWait = true, longWait = false;
+        std::thread other([&] {
+            shortWait = busy.Close(20);  // still under way after 20 ms: says so
+            step.store(1);
+            longWait = busy.Close(10000);  // waits until that call has ended
+            step.store(2);
+        });
+        while (step.load() < 1) Sleep(1);
+        CHECK(!shortWait);
+        Sleep(30);
+        CHECK(step.load() == 1);  // still waiting: the call has not ended
+        busy.Leave();
+        other.join();
+        CHECK(longWait && step.load() == 2);
+        CHECK(!busy.Enter());
+    }
+
+    // DEV-11: the sample-rate refusal on an interface names Hovercraft Audio's
+    // Settings too (the interface is set to the rate chosen there), not only the
+    // interface's own window. Still within getErrorMessage's 124 characters.
+    {
+        const std::string asio = ar::RateRefusalText(true);
+        CHECK(asio.find("Hovercraft Audio's Settings") != std::string::npos);
+        CHECK(asio.find("settings window") != std::string::npos);
+        CHECK(asio.find("own setting") == std::string::npos);
+        CHECK(asio.size() < 124);
+    }
+
+    // DEV-9: an ASIO interface that does not answer for a channel's sample format
+    // is not opened (the channel was taken as 32-bit float), and says which one.
+    {
+        CHECK(ar::ChannelFormatError("Unit", false, 2, true, 19, 4).empty());  // answered, a format it knows
+        CHECK(ar::ChannelFormatError("Unit", false, 2, false, 19, 4) == "'Unit' does not say the sample format of its output 3");
+        CHECK(ar::ChannelFormatError("Unit", true, 0, false, 0, 0) == "'Unit' does not say the sample format of its input 1");
+        CHECK(ar::ChannelFormatError("Unit", true, 0, true, 99, 0) ==
+              "'Unit' uses a sample format Hovercraft Audio does not know (99)");
+    }
+
+    // DEV-1: what Windows sound adds to the latency apps are told (they were told
+    // Windows' own figure alone, 0, and microphone takes landed 15 to 40 ms late).
+    {
+        CHECK(ar::DriftTarget(480, 480) == 1443 && ar::DriftTarget(128, 480) == 739 && ar::DriftTarget(128, 0) == 387);
+        CHECK(ar::DriftInLatency(480, 480) == 1203);     // with the buffer: 1683 frames, 35 ms
+        CHECK(ar::DriftInLatency(128, 480) == 851);      // with the buffer: 979 frames, 20 ms
+        CHECK(ar::DriftInLatency(128, 0) == 323);        // packets of a period
+        CHECK(ar::DriftInLatency(128, 480, 96) == 947);  // Windows' own figure comes on top
+        CHECK(ar::SharedOutLatency(480, 0) == 480 && ar::SharedOutLatency(128, 64) == 192);
+        // Measured on the queue itself: a counting signal (frame n carries n) comes
+        // in whole packets and is read a period at a time, both on one clock. How
+        // old the first frame of a period is when it is read, on average, in frames.
+        auto age = [](uint32_t period, uint32_t packet, uint32_t phase) {
+            ar::DriftBuffer db;
+            db.Reset(1, period, packet);
+            std::vector<float> pk(packet), out(period);
+            float* outP[1] = {out.data()};
+            uint64_t pushed = 0;
+            double sum = 0.0;
+            int n = 0;
+            const int ticks = static_cast<int>(48000ull * 60 / period);
+            for (int k = 0; k < ticks; ++k) {
+                const uint64_t t = phase + static_cast<uint64_t>(k) * period;
+                while (pushed + packet <= t) {  // every packet that is whole by now
+                    for (uint32_t i = 0; i < packet; ++i) pk[i] = static_cast<float>(pushed + i);
+                    db.Push(pk.data(), packet);
+                    pushed += packet;
+                }
+                if (db.Pull(outP) && k > ticks / 2) {  // (once it has settled)
+                    sum += static_cast<double>(t) - static_cast<double>(out[0]);
+                    ++n;
+                }
+            }
+            return n ? sum / n : -1.0;
+        };
+        // What apps are told (one buffer + DriftInLatency) is that age: with a
+        // packet of 480 beside a period of 128 every phase comes by; with both
+        // 480 the packet comes at one fixed moment between two reads (here: half way).
+        const double a128 = age(128, 480, 0), a480 = age(480, 480, 240);
+        std::printf("drift latency: 128/480 measured %.1f, told %u; 480/480 measured %.1f, told %u\n", a128,
+                    128 + ar::DriftInLatency(128, 480), a480, 480 + ar::DriftInLatency(480, 480));
+        CHECK(std::fabs(a128 - (128.0 + ar::DriftInLatency(128, 480))) <= 32.0);
+        CHECK(std::fabs(a480 - (480.0 + ar::DriftInLatency(480, 480))) <= 8.0);
+        // ...and never more than half a packet off, whenever the packet comes.
+        for (const uint32_t phase : {1u, 120u, 360u, 479u})
+            CHECK(std::fabs(age(480, 480, phase) - (480.0 + ar::DriftInLatency(480, 480))) <= 240.0 + 8.0);
+        // Before: 480 frames told for both, 1200 short of it.
+        CHECK(a480 - 480.0 > 1000.0);
+    }
 }

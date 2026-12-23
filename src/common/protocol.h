@@ -43,8 +43,9 @@ constexpr const wchar_t* kRouterMutexName = L"Local\\" AR_ID_W L".Router";
 // The control pipe: one for each Windows session (two signed-in users each
 // have their own router; up to 0.3.0 one name served the whole PC, and an
 // elevated setup in one session stopped the other user's router: review,
-// 2026-12-12). Clients try the old name after it, for a router of 0.3.0 or
-// older (an update stops it through that one).
+// 2026-12-12). The old name is tried only by a caller that asks for it (PipeCall's
+// oldName): no router since 1.0.0 serves it, and any local account could hold
+// it (audit of 1.2.0, RTR-2).
 constexpr const wchar_t* kOldPipeName = L"\\\\.\\pipe\\" AR_ID_W;
 inline std::wstring PipeName() {
     DWORD session = 0;

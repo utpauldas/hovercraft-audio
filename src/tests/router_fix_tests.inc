@@ -1,5 +1,6 @@
 // Hovercraft Audio - tests for the router's fixes of the 1.0.0 bug round
-// (2026-12-13), read into unit_tests.cpp's main(). Each part names the finding.
+// (2026-12-13) and, at the end, of the studio audit of 1.2.0 (2026-12-23), read
+// into unit_tests.cpp's main(). Each part names the finding.
 // Copyright (C) 2026 Samz Paul. Licensed under the GNU GPL version 3.
 {
     namespace fs = std::filesystem;
@@ -285,6 +286,188 @@
         while (std::getline(in, l))
             if (!l.empty() && l[0] != '#') names.push_back(ar::SoundAppName(l));
         CHECK(names.size() == 2 && names[0] == "serato dj pro" && names[1] == "chrome");
+    }
+
+    // -----------------------------------------------------------------------
+    // The studio audit of 1.2.0 (2026-12-23). Each part names the finding.
+
+    // RTR-7 / DOC-3: every line of router.log carries the date, as driver.log's
+    // do; the window's Log tab and "log" on the pipe keep the time only (the
+    // tests and the window read those: "<seq> <level> <time> <text>"). A run's
+    // first line names the version and the day.
+    {
+        SYSTEMTIME t{};
+        t.wYear = 2026;
+        t.wMonth = 12;
+        t.wDay = 3;
+        t.wHour = 7;
+        t.wMinute = 5;
+        t.wSecond = 9;
+        t.wMilliseconds = 81;
+        const ar::LogText plain = ar::LogLineText(t, 0, "streaming: ASIO 'Focusrite USB ASIO' 48000 Hz");
+        CHECK(plain.shown == "07:05:09.081 streaming: ASIO 'Focusrite USB ASIO' 48000 Hz");  // as it always was
+        CHECK(plain.filed == "2026-12-03 07:05:09.081 streaming: ASIO 'Focusrite USB ASIO' 48000 Hz");
+        CHECK(ar::LogLineText(t, 1, "late").shown == "07:05:09.081 WARNING: late");
+        CHECK(ar::LogLineText(t, 2, "no device").filed == "2026-12-03 07:05:09.081 PROBLEM: no device");
+        CHECK(ar::StartLine("Hovercraft Audio", "1.2.1", t, 6324, false, false) ==
+              "---- Hovercraft Audio 1.2.1 starting on 2026-12-03 (pid 6324)");
+        CHECK(ar::StartLine("Hovercraft Audio", "1.2.1", t, 6324, true, true) ==
+              "---- Hovercraft Audio 1.2.1 starting on 2026-12-03 (pid 6324, as administrator) at sign-in");
+    }
+
+    // DOC-4: a device, rate or buffer chosen by the user leaves a line that says
+    // it was chosen (it read like the router leaving the interface by itself).
+    {
+        CHECK(ar::DeviceChosenLine("in the window or by a command", "wasapi", "", "asio", "Focusrite USB ASIO") ==
+              "device chosen in the window or by a command: Windows sound (it was Focusrite USB ASIO)");
+        CHECK(ar::DeviceChosenLine("in the menu of the icon by the clock", "asio", "Focusrite USB ASIO", "wasapi", "") ==
+              "device chosen in the menu of the icon by the clock: Focusrite USB ASIO (it was Windows sound)");
+        CHECK(ar::DeviceChosenLine("in the window or by a command", "asio", "Focusrite USB ASIO", "asio", "Focusrite USB ASIO") ==
+              "device chosen in the window or by a command: Focusrite USB ASIO (the same as before: it is opened again)");
+        CHECK(ar::SettingsChosenLine(44100, 128, true) ==
+              "settings chosen in the window or by a command: rate 44100 Hz, buffer 128 frames, microphone on");
+        CHECK(ar::SettingsChosenLine(0, 0, false) ==
+              "settings chosen in the window or by a command: the device's own rate, the device's own buffer, microphone off");
+    }
+
+    // DOC-5: an app's leaving is said as plainly as its arrival, once each.
+    {
+        ar::SlotNews n = ar::SlotChange(0, 0, 0, 0);
+        CHECK(!n.closed && !n.opened);  // a free place stays free
+        n = ar::SlotChange(0, 0, 13640, 0);
+        CHECK(n.opened && !n.closed);
+        n = ar::SlotChange(13640, 500, 13640, 900);
+        CHECK(!n.opened && !n.closed);  // it plays on
+        n = ar::SlotChange(13640, 900, 0, 0);
+        CHECK(n.closed && !n.opened);   // (never said before)
+        // VirtualDJ closed and came back as another process between two looks.
+        n = ar::SlotChange(8992, 900, 7840, 0);
+        CHECK(n.closed && n.opened);
+        // Live closed the driver and had it open again 4 ms later (the same
+        // process, the same place): its periods start at 0 again.
+        n = ar::SlotChange(4321, 100000, 4321, 3);
+        CHECK(n.closed && n.opened);
+        n = ar::SlotChange(4321, 0, 4321, 0);
+        CHECK(!n.closed && !n.opened);  // open, not playing yet
+        // One line an event, however often the place is looked at.
+        const uint32_t pids[] = {0, 0, 77, 77, 77, 77, 0, 0, 0, 88, 88, 0};
+        const uint64_t cycles[] = {0, 0, 0, 40, 80, 2, 0, 0, 0, 0, 10, 0};
+        uint32_t told = 0;
+        uint64_t toldCycles = 0;
+        int opened = 0, closed = 0;
+        for (int i = 0; i < 12; ++i) {
+            const ar::SlotNews e = ar::SlotChange(told, toldCycles, pids[i], cycles[i]);
+            opened += e.opened ? 1 : 0;
+            closed += e.closed ? 1 : 0;
+            told = pids[i];
+            toldCycles = cycles[i];
+        }
+        CHECK(opened == 3 && closed == 3);  // 77 came, closed and came back, left; 88 came and left
+        CHECK(ar::SlotLine(1, "virtualdj", 13640, true) == "slot 1: virtualdj (pid 13640) opened the driver");  // (as it was)
+        CHECK(ar::SlotLine(1, "virtualdj", 13640, false) == "slot 1: virtualdj (pid 13640) closed the driver");
+    }
+
+    // GAP-10: the place of an app that went away is freed with the rate it had
+    // asked for (a 1.0.0 driver taking the place next does not clear it).
+    {
+        auto slot = std::make_unique<ar::ClientSlot>();
+        slot->state.store(ar::kSlotRunning);
+        slot->pid.store(4242);
+        slot->activeIn.store(3);
+        slot->activeOut.store(3);
+        slot->askedRate.store(44100);
+        wcscpy(slot->app, L"FL64");
+        ar::FreeLeftSlot(*slot);
+        CHECK(slot->askedRate.load() == 0);
+        CHECK(slot->state.load() == ar::kSlotFree && slot->pid.load() == 0 && slot->app[0] == 0 &&
+              slot->activeIn.load() == 0 && slot->activeOut.load() == 0);
+    }
+
+    // RTR-6 / DEV-3: the silent test clock is for dev builds only: "device null"
+    // and --device null are refused in the release, as kind=null in device.txt was.
+    {
+        CHECK(ar::DeviceKindUsable("wasapi", true) && ar::DeviceKindUsable("asio", true));
+        CHECK(!ar::DeviceKindUsable("null", true));   // the release
+        CHECK(ar::DeviceKindUsable("null", false));   // dev builds: the tests run on it
+        CHECK(!ar::DeviceKindUsable("", true) && !ar::DeviceKindUsable("NULL", false) && !ar::DeviceKindUsable("speakers", false));
+        CHECK(ar::DeviceKindUsable("null") == !ar::kReleaseBuild);
+        CHECK(ar::ParseDeviceFile("kind=null\n").found == ar::DeviceKindUsable("null"));  // the file and the pipe agree
+    }
+
+    // RTR-11: the icon by the clock, refused by Windows, is tried again: at
+    // every 500 ms tick for 5 s, then every 5 s for two minutes, then once a minute.
+    {
+        CHECK(ar::TrayRetryDue(1, 1) && !ar::TrayRetryDue(1, 0));
+        CHECK(ar::TrayRetryDue(9, 1) && !ar::TrayRetryDue(10, 1) && !ar::TrayRetryDue(10, 9) && ar::TrayRetryDue(10, 10));
+        CHECK(!ar::TrayRetryDue(34, 119) && ar::TrayRetryDue(34, 120));
+        int tries = 1, ticks = 0, made = 0;  // refused at the start, then for ten minutes
+        for (int tick = 0; tick < 1200; ++tick) {
+            if (!ar::TrayRetryDue(tries, ++ticks)) continue;
+            ticks = 0;
+            ++tries;
+            ++made;
+        }
+        CHECK(made == 40);  // (never before: 0)
+    }
+
+    // RTR-8: a state file is written whole and checked (device.txt was not: a
+    // failed write went unnoticed and nothing was said).
+    {
+        const std::wstring file = (dir / L"device.txt").wstring();
+        std::string text;
+        CHECK(ar::WriteStateFile(file, "kind=asio\nname=Focusrite USB ASIO\ncapture=1\n"));
+        CHECK(ar::ReadTextFile(file, text, 1) == ar::TextFile::Read && text == "kind=asio\nname=Focusrite USB ASIO\ncapture=1\n");
+        CHECK(ar::WriteStateFile(file, "kind=wasapi\n"));
+        CHECK(ar::ReadTextFile(file, text, 1) == ar::TextFile::Read && text == "kind=wasapi\n");
+        CHECK(!fs::exists(fs::path(file + L".new"), ec));
+        // Held by a program that lets nobody replace it: not written, and it says so.
+        HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+        SetLastError(ERROR_SUCCESS);
+        CHECK(!ar::WriteStateFile(file, "kind=asio\nname=Other\n"));
+        CHECK(GetLastError() != ERROR_SUCCESS);
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+        CHECK(ar::ReadTextFile(file, text, 1) == ar::TextFile::Read && text == "kind=wasapi\n");  // the old one, as it was
+        CHECK(!fs::exists(fs::path(file + L".new"), ec));                                       // and nothing left beside it
+        CHECK(!ar::WriteStateFile((dir / L"no folder" / L"device.txt").wstring(), "kind=wasapi\n"));
+    }
+
+    // UPD-2: a stale answer (the server no longer has the setup it named, or
+    // another file came) gets one fresh look and one more try, never a loop.
+    // Every press of Update used the same dead answer again before.
+    {
+        CHECK(ar::upd::SetupGone("the download server answered 404") && ar::upd::SetupGone("the download server answered 410"));
+        CHECK(!ar::upd::SetupGone("the download server answered 403") && !ar::upd::SetupGone("the download server answered 503") &&
+              !ar::upd::SetupGone("no answer in time"));
+        CHECK(ar::upd::LookAgainOnce(0, false, "the download server answered 404"));
+        CHECK(!ar::upd::LookAgainOnce(1, false, "the download server answered 404"));  // once only
+        CHECK(ar::upd::LookAgainOnce(0, true, "") && !ar::upd::LookAgainOnce(1, true, ""));  // its fingerprint or size
+        CHECK(ar::upd::LookAgainOnce(0, false, "the file is bigger than it should be"));
+        // The network's faults are not a stale answer (those are tried again as they are: RetryDownload).
+        CHECK(!ar::upd::LookAgainOnce(0, false, "no answer in time") &&
+              !ar::upd::LookAgainOnce(0, false, "the download server answered 503"));
+        CHECK(!ar::upd::LookAgainOnce(0, false, "the router is stopping") &&
+              !ar::upd::LookAgainOnce(0, false, "could not write the download (disk full?)") &&
+              !ar::upd::LookAgainOnce(0, false, "the download was sent on to an address that is not trusted (evil.example)"));
+        CHECK(!ar::upd::RetryDownload("the download server answered 404"));  // (the same address again would not help)
+    }
+
+    // UPD-13: a size no setup can have never becomes a whole number (1e30 and
+    // infinity turned into one are not defined in C++). On this processor the
+    // old code happened to refuse them too: these hold what must stay so.
+    {
+        const std::string sha(64, 'a');
+        auto answer = [&](const std::string& size) {
+            return "{\"versions\":[\"9.0.0\"],\"download\":{\"version\":\"9.0.0\",\"url\":\"https://"
+                   "harmony-plus.samzpaul.workers.dev/files/hovercraft-audio/HovercraftAudio-Setup-9.0.0.exe\",\"sha256\":\"" +
+                   sha + "\",\"size\":" + size + "}}";
+        };
+        ar::upd::Answer a;
+        CHECK(ar::upd::ParseAnswer(answer("12302336"), false, a) && a.hasDownload && a.download.size == 12302336);
+        CHECK(ar::upd::ParseAnswer(answer("1.2302336e7"), false, a) && a.hasDownload && a.download.size == 12302336);
+        CHECK(ar::upd::ParseAnswer(answer("67108864"), false, a) && a.hasDownload);  // the most a setup can be
+        for (const char* bad : {"1e30", "1e400", "-1e30", "9223372036854775808", "1e19", "67108865", "0", "-1", "0.5"})
+            CHECK(ar::upd::ParseAnswer(answer(bad), false, a) && !a.hasDownload);
     }
 
     fs::remove_all(dir, ec);

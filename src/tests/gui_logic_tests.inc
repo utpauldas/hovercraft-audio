@@ -407,6 +407,8 @@
         CHECK(gl::VersionTip("0.3.8", "") == "Hovercraft Audio 0.3.8.");
         const std::string tip = gl::VersionTip("0.3.8", "0.3.7");
         CHECK(tip.rfind("Hovercraft Audio 0.3.8. The Hovercraft Audio running now is 0.3.7", 0) == 0 && tip.find("off and on") != std::string::npos);
+        // The ON/OFF switch is at the right of the cables: it said "the switch on the left" (audit of 1.2.0, GUI-9).
+        CHECK(tip.find("left") == std::string::npos && tip.find("the ON/OFF switch at the right") != std::string::npos);
         // The number apps are given by ASIO's getDriverVersion follows the version text.
         int a = 0, b = 0, c = 0;
         CHECK(std::sscanf(AR_VERSION_TEXT, "%d.%d.%d", &a, &b, &c) == 3 && AR_VERSION_NUMBER == a * 10000 + b * 100 + c);
@@ -682,6 +684,126 @@
         const auto other = gl::WithLinkLevel({R("vlc/out/1 -> dev/out/1  -3")}, links[0], -6.0f, -10.0f);
         CHECK(other[0].gainDb == -3.0f);
     }
+    // GUI-1 (audit of 1.2.0): a link moved into the slider's end and back gives
+    // every cable the level it had. A cable's own level was never kept, only
+    // worked out as its route's level less the link's: at -60 or +12 dB it was
+    // lost, and with the link back at 0 dB a cable of -10 dB played at 0 dB, and
+    // one of -30 dB at 0 dB too.
+    {
+        const std::string k1 = "virtualdj/out:1>dev/out:1", k2 = "virtualdj/out:2>dev/out:2";
+        const std::vector<ar::Route> routes = {R("virtualdj/out/1 -> dev/out/1  -10"), R("virtualdj/out/2 -> dev/out/2  -30")};
+        // As the window does it: the link's line with the own levels after it,
+        // then the link's slider moved, each time from the routes the router has.
+        std::vector<gl::Link> links = gl::ParseLinks("# link\t0\t" + k1 + "\t" + k2 + "\n# linkown\t-10\t-30\n");
+        CHECK(links.size() == 1 && links[0].members == (std::vector<std::string>{k1, k2}) && links[0].gainDb == 0.0f);
+        std::vector<ar::Route> now = routes;
+        auto moveTo = [&](float db) {
+            const float old = links[0].gainDb;
+            links[0].gainDb = gl::LevelToSend(db);
+            now = gl::WithLinkLevel(now, links[0], old, links[0].gainDb);
+        };
+        moveTo(-60.0f);
+        CHECK(Texts(now) == (std::vector<std::string>{"virtualdj/out/1 -> dev/out/1  -60", "virtualdj/out/2 -> dev/out/2  -60"}));
+        moveTo(0.0f);
+        CHECK(Texts(now) == Texts(routes));
+        // The cable's own slider shows the same before, with the link at the end, and after.
+        CHECK(gl::OwnLevel(links[0], k1, now[0].gainDb) == -10.0f && gl::OwnLevel(links[0], k2, now[1].gainDb) == -30.0f);
+        moveTo(-60.0f);
+        CHECK(gl::OwnLevel(links[0], k1, now[0].gainDb) == -10.0f && gl::OwnLevel(links[0], k2, now[1].gainDb) == -30.0f);
+        CHECK(!gl::SyncOwnLevels(links, now));  // (the router has what the window sent: nothing to work out)
+        moveTo(0.0f);
+        CHECK(Texts(now) == Texts(routes));
+        CHECK(gl::OwnLevel(links[0], k1, now[0].gainDb) == -10.0f && gl::OwnLevel(links[0], k2, now[1].gainDb) == -30.0f);
+        // Part of the way is enough to meet the end: -30 with the link at -40.
+        moveTo(-40.0f);
+        CHECK(now[0].gainDb == -50.0f && now[1].gainDb == -60.0f);
+        moveTo(0.0f);
+        CHECK(Texts(now) == Texts(routes));
+        // The mirror at the top: +6 and 0 dB, the link to +12 and back.
+        const std::vector<ar::Route> loud = {R("virtualdj/out/1 -> dev/out/1  6"), R("virtualdj/out/2 -> dev/out/2")};
+        links = gl::ParseLinks("# link\t0\t" + k1 + "\t" + k2 + "\n# linkown\t6\t0\n");
+        now = loud;
+        moveTo(12.0f);
+        CHECK(now[0].gainDb == 12.0f && now[1].gainDb == 12.0f && gl::OwnLevel(links[0], k1, 12.0f) == 6.0f);
+        moveTo(0.0f);
+        CHECK(Texts(now) == Texts(loud) && gl::OwnLevel(links[0], k1, now[0].gainDb) == 6.0f);
+        // A cable's own level set while the link holds it at the end is kept as
+        // it was set (the one cable's row: only the sum sent is held).
+        moveTo(-60.0f);
+        gl::SetOwnLevel(links[0], k1, -20.0f);
+        now[0].gainDb = gl::LevelToSend(-20.0f + links[0].gainDb);
+        CHECK(now[0].gainDb == -60.0f && !gl::SyncOwnLevels(links, now) && gl::OwnLevel(links[0], k1, now[0].gainDb) == -20.0f);
+        moveTo(0.0f);
+        CHECK(now[0].gainDb == -20.0f && now[1].gainDb == 0.0f);
+
+        // The own levels ride along with the link's line: in the ini, presets and
+        // undo steps; the router skips both lines.
+        links = gl::ParseLinks("# link\t-6\t" + k1 + "\t" + k2 + "\n# linkown\t-10\t-30\n");
+        const std::string text = gl::LinksText(links);
+        CHECK(text == "# link\t-6\t" + k1 + "\t" + k2 + "\n# linkown\t-10\t-30\n");
+        const auto again = gl::ParseLinks(RoutesText(routes) + text);
+        CHECK(again.size() == 1 && again[0].gainDb == -6.0f && again[0].members == links[0].members &&
+              again[0].own == (std::vector<float>{-10.0f, -30.0f}));
+        std::vector<std::string> errors;
+        CHECK(ar::ParseRoutes(RoutesText(routes) + text, errors).size() == 2 && errors.empty());
+        // (A window of 1.2.0 or older reads only lines that begin "# link<tab>": the own levels' line is none.)
+        CHECK(std::string("# linkown\t-10\t-30").rfind("# link\t", 0) != 0);
+        // A file of 1.2.0 or older has no such line: it loads as before, the own
+        // level worked out as the route's level less the link's.
+        std::vector<gl::Link> old = gl::ParseLinks("# link\t-6\t" + k1 + "\t" + k2 + "\n");
+        CHECK(old.size() == 1 && old[0].own.empty() && gl::LinksText(old) == "# link\t-6\t" + k1 + "\t" + k2 + "\n");
+        const std::vector<ar::Route> played = {R("virtualdj/out/1 -> dev/out/1  -16"), R("virtualdj/out/2 -> dev/out/2  -36")};
+        CHECK(gl::OwnLevel(old[0], k1, -16.0f) == -10.0f);
+        CHECK(Texts(gl::WithLinkLevel(played, old[0], -6.0f, -10.0f)) ==
+              (std::vector<std::string>{"virtualdj/out/1 -> dev/out/1  -20", "virtualdj/out/2 -> dev/out/2  -40"}));
+        CHECK(gl::SyncOwnLevels(old, played) && old[0].own == (std::vector<float>{-10.0f, -30.0f}) && !gl::SyncOwnLevels(old, played));
+        // Lines that are not a link's own levels change nothing: another number
+        // of them, one not right after its link, one not known ("?").
+        CHECK(gl::ParseLinks("# link\t0\t" + k1 + "\t" + k2 + "\n# linkown\t-10\n")[0].own.empty());
+        CHECK(gl::ParseLinks("# link\t0\t" + k1 + "\t" + k2 + "\ndev/in/1 -> */in/1\n# linkown\t-10\t-30\n")[0].own.empty());
+        const auto part = gl::ParseLinks("# link\t0\t" + k1 + "\t" + k2 + "\n# linkown\t?\t-30\n");
+        CHECK(part[0].own.size() == 2 && !std::isfinite(part[0].own[0]) && part[0].own[1] == -30.0f &&
+              gl::OwnLevel(part[0], k1, -7.0f) == -7.0f && gl::LinksText(part).find("# linkown\t?\t-30\n") != std::string::npos);
+
+        // Routes changed from outside the window (hovercraft_audio_ctl): the
+        // router is the one to believe, and that cable's own level is worked out
+        // again; the other cable keeps its own.
+        links = gl::ParseLinks("# link\t0\t" + k1 + "\t" + k2 + "\n# linkown\t-10\t-30\n");
+        const std::vector<ar::Route> outside = {R("virtualdj/out/1 -> dev/out/1  -3"), R("virtualdj/out/2 -> dev/out/2  -30")};
+        CHECK(gl::SyncOwnLevels(links, outside) && links[0].own == (std::vector<float>{-3.0f, -30.0f}));
+        CHECK(!gl::SyncOwnLevels(links, outside));
+        // ...a level below the slider (the router takes -96): read once, not again and again.
+        const std::vector<ar::Route> deep = {R("virtualdj/out/1 -> dev/out/1  -90"), R("virtualdj/out/2 -> dev/out/2  -30")};
+        CHECK(gl::SyncOwnLevels(links, deep) && links[0].own[0] == -90.0f && !gl::SyncOwnLevels(links, deep));
+        // ...a cable whose route is gone keeps the own level it has.
+        CHECK(!gl::SyncOwnLevels(links, {R("virtualdj/out/2 -> dev/out/2  -30")}) && links[0].own[0] == -90.0f);
+        // A cable taken out of a link takes its own level with it.
+        std::vector<gl::Link> three = gl::ParseLinks("# link\t0\ta/out:1>dev/out:1\ta/out:2>dev/out:2\ta/out:3>dev/out:3\n# linkown\t-1\t-2\t-3\n");
+        const auto two = gl::WithoutMembers(three, {"a/out:2>dev/out:2"});
+        CHECK(two.size() == 1 && two[0].members == (std::vector<std::string>{"a/out:1>dev/out:1", "a/out:3>dev/out:3"}) &&
+              two[0].own == (std::vector<float>{-1.0f, -3.0f}));
+    }
+    // GUI-7 (audit of 1.2.0): the cables of two copies of one program are one
+    // route to the router. Linked as drawn (the cables of both copies chosen),
+    // that route was written twice, and played twice as loud.
+    {
+        const std::vector<gl::Node> boxes = {App("app:VirtualDJ", "VirtualDJ", 0, {0}, {0, 1}), App("app:VirtualDJ#2", "VirtualDJ", 2, {0}, {0, 1}),
+                                             devOut};
+        const std::vector<ar::Route> routes = {R("VirtualDJ/out/1-2 -> dev/out/1-2  -4")};
+        const auto cables = gl::Resolve(routes, boxes);
+        CHECK(cables.size() == 4);
+        const auto own = gl::WithOwnLevels(boxes, routes, cables, {-4.0f, -4.0f, -4.0f, -4.0f});
+        CHECK(Texts(own).size() == 2 && Has(Texts(own), "VirtualDJ/out/1 -> dev/out/1  -4") && Has(Texts(own), "VirtualDJ/out/2 -> dev/out/2  -4"));
+        // The link's cables: one for each the router tells apart.
+        const auto distinct = gl::DistinctCables(boxes, cables);
+        CHECK(distinct.size() == 2 && gl::CableKey(boxes, distinct[0]) != gl::CableKey(boxes, distinct[1]));
+        // The same cable of both copies is one cable: nothing to link.
+        CHECK(gl::DistinctCables(boxes, {CableOf(cables, "app:VirtualDJ", 0, "dev:out", 0), CableOf(cables, "app:VirtualDJ#2", 0, "dev:out", 0)}).size() == 1);
+        // One copy's cables alone are as they were.
+        const auto one = gl::WithOwnLevels(boxes, routes, {CableOf(cables, "app:VirtualDJ", 0, "dev:out", 0), CableOf(cables, "app:VirtualDJ", 1, "dev:out", 1)},
+                                           {-4.0f, -1.0f});
+        CHECK(Texts(one).size() == 2 && Has(Texts(one), "VirtualDJ/out/1 -> dev/out/1  -4") && Has(Texts(one), "VirtualDJ/out/2 -> dev/out/2  -1"));
+    }
     // A refused sample rate (owner, 2026-12-20): what the window and the log say.
     {
         CHECK(ar::AskedRateLine("FL Studio", 44100, 48000) == "FL Studio asks for 44100 Hz; Hovercraft Audio plays at 48000 Hz.");
@@ -908,6 +1030,98 @@
         CHECK(!gl::ParseLevel("", db) && !gl::ParseLevel("dB", db) && !gl::ParseLevel("loud", db) && !gl::ParseLevel("-6 x", db) &&
               !gl::ParseLevel("nan", db) && db == 1.0f);
         CHECK(std::string(gl::LevelTip(R("Live/out/1-2 -> dev/out/1-2"), 1)).find("type a number in the box") != std::string::npos);
+    }
+    // A box's own name (owner, 2026-12-23): typed by the user, shown by the window
+    // only; kept in the ini by the box's key.
+    {
+        // What is typed, made fit to keep: no spaces at its ends, one line, 40 letters at most.
+        CHECK(gl::CleanBoxName("  Mixer \t") == "Mixer" && gl::CleanBoxName("My\tmic\r\n") == "My mic");
+        CHECK(gl::CleanBoxName("").empty() && gl::CleanBoxName("   ").empty() && gl::CleanBoxName("\t\n").empty());
+        CHECK(gl::CleanBoxName("Main out (L/R) #2") == "Main out (L/R) #2");
+        CHECK(gl::kBoxNameMax == 40 && gl::CleanBoxName(std::string(60, 'a')) == std::string(40, 'a'));
+        CHECK(gl::CleanBoxName(std::string(39, 'a') + " b") == std::string(39, 'a'));  // (cut at 40, and no space left at its end)
+        // English letters, digits and signs only (owner, 2026-12-23): letters of another
+        // writing are left out, and a name of only those is no name.
+        const std::string ka = "\xE0\xA6\x95";
+        CHECK(gl::CleanBoxName(ka + "Mix" + ka + "er " + ka) == "Mixer" && gl::CleanBoxName(ka + ka).empty() &&
+              gl::CleanBoxName("caf\xC3\xA9 1") == "caf 1");
+        CHECK(gl::BoxNameChar('A') && gl::BoxNameChar('~') && gl::BoxNameChar(' ') && !gl::BoxNameChar(0x7F) &&
+              !gl::BoxNameChar(0x995) && !gl::BoxNameChar('\t') && !gl::BoxNameChar(0xE9));
+        // A real name with such letters, left as the field held it, is no new name.
+        CHECK(gl::BoxNameToKeep("M\xC3\xBCsic", "M\xC3\xBCsic").empty() && gl::BoxNameToKeep("M\xC3\xBCsic 2", "M\xC3\xBCsic") == "Msic 2");
+        CHECK(gl::Utf8Prefix("a\xC3\xA9z", 2) == 3 && gl::Utf8Prefix("a\xC3\xA9z", 1) == 1 && gl::Utf8Prefix("abc", 10) == 3 &&
+              gl::Utf8Prefix("", 5) == 0 && gl::Utf8Prefix(ka + ka, 1) == 3);
+        // The name a box shows: the user's own, else its real one.
+        std::map<std::string, std::string> names;
+        CHECK(gl::ShownBoxName(names, "app:Ableton Live 12 Suite", "Ableton Live 12 Suite") == "Ableton Live 12 Suite");
+        names["app:Ableton Live 12 Suite"] = "Mixer";
+        names["dev:in"] = "Mic";
+        CHECK(gl::ShownBoxName(names, "app:Ableton Live 12 Suite", "Ableton Live 12 Suite") == "Mixer" &&
+              gl::ShownBoxName(names, "dev:in", "Device in") == "Mic" && gl::ShownBoxName(names, "dev:out", "Device out") == "Device out" &&
+              gl::ShownBoxName(names, "app:Ableton Live 12 Suite#2", "Ableton Live 12 Suite (2)") == "Ableton Live 12 Suite (2)");
+        // What a typed name becomes: nothing typed, or the real name itself, and the box has its real name again.
+        CHECK(gl::BoxNameToKeep("  Mixer ", "Ableton Live 12 Suite") == "Mixer");
+        CHECK(gl::BoxNameToKeep("", "Device in").empty() && gl::BoxNameToKeep("   ", "Device in").empty() &&
+              gl::BoxNameToKeep("Device in", "Device in").empty() && gl::BoxNameToKeep(" Device in ", "Device in").empty());
+        CHECK(gl::BoxNameToKeep(std::string(40, 'x'), std::string(55, 'x')).empty());  // (a long real name, as the field holds it)
+        CHECK(gl::BoxNameToKeep("Mic", "").size() == 3);                               // (its app closed meanwhile)
+        // The ini's line, written and read back; any other line is none.
+        const std::string line = gl::BoxNameLine("app:Ableton Live 12 Suite", "Mixer");
+        CHECK(line == "name\tapp:Ableton Live 12 Suite\tMixer");
+        std::string key, name;
+        CHECK(gl::ParseBoxNameLine(line, key, name) && key == "app:Ableton Live 12 Suite" && name == "Mixer");
+        CHECK(gl::ParseBoxNameLine(gl::BoxNameLine("sound:serato dj pro", "Decks 1+2") + "\r", key, name) && key == "sound:serato dj pro" &&
+              name == "Decks 1+2");
+        // (A line written with letters of another writing, by hand: they are left out; none left, no name.)
+        CHECK(gl::ParseBoxNameLine(gl::BoxNameLine("dev:in", ka + "Mic" + ka), key, name) && name == "Mic");
+        CHECK(!gl::ParseBoxNameLine(gl::BoxNameLine("dev:in", ka + ka), key, name));
+        CHECK(gl::ParseBoxNameLine("name\tapp:Synth #2#2\tPad  two", key, name) && key == "app:Synth #2#2" && name == "Pad  two");
+        key = name = "untouched";
+        CHECK(!gl::ParseBoxNameLine("box\tdev:in\t10\t20", key, name) && !gl::ParseBoxNameLine("name\tdev:in", key, name) &&
+              !gl::ParseBoxNameLine("name\tdev:in\t  ", key, name) && !gl::ParseBoxNameLine("name\t\tMic", key, name) &&
+              !gl::ParseBoxNameLine("soundtitle\tchrome\tGoogle Chrome", key, name) && key == "untouched" && name == "untouched");
+        // What the window says: both names in a renamed box's tooltip, and what was done.
+        CHECK(gl::RenamedLine("Mixer", "Ableton Live 12 Suite") == "Shown as \"Mixer\". Its real name: Ableton Live 12 Suite.");
+        CHECK(gl::RenameMessage("Mixer", "Ableton Live 12 Suite").rfind("The box is shown as \"Mixer\" now; its real name is Ableton Live 12 Suite.", 0) == 0);
+        CHECK(gl::RenameMessage("Mic", "").rfind("The box is shown as \"Mic\" now. Only the window shows", 0) == 0);
+        CHECK(gl::RenameMessage("", "Device in") == "The box shows its real name again: Device in.");
+        // The routes never see it: a cable of a renamed box is its app's, as before.
+        const std::vector<gl::Node> boxes = {App("app:Ableton Live 12 Suite", "Ableton Live 12 Suite", 0, {}, {0, 1}), devOut};
+        CHECK(Texts(gl::RoutesFor(boxes, {{{"app:Ableton Live 12 Suite", true, 0}, {"dev:out", false, 0}}}, 0.0f)) ==
+              std::vector<std::string>{"Ableton Live 12 Suite/out/1 -> dev/out/1"});
+    }
+    // GUI-3 (audit of 1.2.0): Windows' fonts are where Windows says they are, not
+    // in "C:\\Windows\\Fonts" as was written into the window.
+    {
+        CHECK(gl::FontFile(L"D:\\Windows\\Fonts", L"D:\\Windows", L"seguisb.ttf") == L"D:\\Windows\\Fonts\\seguisb.ttf");
+        CHECK(gl::FontFile(L"", L"E:\\WINNT", L"segoeui.ttf") == L"E:\\WINNT\\Fonts\\segoeui.ttf");
+        CHECK(gl::FontFile(L"", L"", L"segoeui.ttf").empty());
+    }
+    // UPD-5 (audit of 1.2.0): the Update panel promised Windows' question
+    // ("Windows asks \"Yes\" once", "Say \"Yes\" when Windows asks"). Run as
+    // administrator, Hovercraft Audio starts the setup without one.
+    for (const char* said : {gl::kUpdateMayAsk, gl::kUpdateIfAsked}) {
+        const std::string t = said;
+        CHECK(t.find("\"Yes\"") != std::string::npos && (t.find("may ask") != std::string::npos || t.rfind("If Windows asks", 0) == 0));
+        CHECK(t.find("asks \"Yes\" once") == std::string::npos && t.find("when Windows asks") == std::string::npos);
+    }
+    // RTR-2 / GUI-5 (audit of 1.2.0): the window and hovercraft_audio_ctl asked
+    // the old pipe name every session shares whenever no router of this session
+    // answered; no router since 1.0.0 serves it, and any program could. A pipe
+    // of that name that takes no reader stands in for such a program: asked, it
+    // answers "access denied"; left alone, the call ends as "no router".
+    {
+        HANDLE old = CreateNamedPipeW(ar::kOldPipeName, PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                      PIPE_TYPE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 0, 0, nullptr);
+        if (old != INVALID_HANDLE_VALUE) {
+            std::string reply;
+            SetLastError(0);
+            const bool there = ar::PipeCall("status", reply, 300, true);  // (true: this session's own router is running)
+            const DWORD e = GetLastError();
+            CHECK(there || e == ERROR_FILE_NOT_FOUND);
+            CHECK(!ar::PipeCall("status", reply, 300, true, true) || there);  // (asked for, the old name is still tried)
+            CloseHandle(old);
+        }
     }
     // The window opens at a zoom where the boxes read well (owner, 2026-12-22).
     CHECK(gl::StartZoom(0.4f) == gl::kStartZoom && gl::StartZoom(1.0f) == 1.05f && gl::StartZoom(1.8f) == 1.8f &&

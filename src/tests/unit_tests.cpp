@@ -144,13 +144,17 @@ int main() {
         CHECK(ar::DeleteOrLater(f) && !fs::exists(f, ec));
         CHECK(ar::DeleteOrLater(dir / L"not there"));
         // A setup an Update downloaded deletes itself when it ends; one started
-        // from anywhere else stays (laptop, 2026-12-12).
-        CHECK(ar::IsDownloadedSetup(L"C:\\Users\\x\\AppData\\Local\\Hovercraft Audio\\updates\\HovercraftAudio-Setup-0.3.4.exe"));
-        CHECK(ar::IsDownloadedSetup(L"C:\\Program Files\\Hovercraft Audio\\updates\\HovercraftAudio-Setup-0.3.4.exe"));
-        CHECK(ar::IsDownloadedSetup(L"C:\\Users\\x\\AppData\\Local\\Audio Router\\updates\\AudioRouter-Setup-0.3.4.exe"));
-        CHECK(!ar::IsDownloadedSetup(L"C:\\Users\\x\\Downloads\\HovercraftAudio-Setup-0.3.4.exe"));
-        CHECK(!ar::IsDownloadedSetup(L"C:\\Program Files\\Hovercraft Audio\\hovercraft_audio_setup.exe"));
-        CHECK(!ar::IsDownloadedSetup(L"C:\\x\\updates\\something-else.exe"));
+        // from anywhere else stays (laptop, 2026-12-12). Only in our own updates
+        // folders, by the whole path (audit of 1.2.0, UPD-8: setup_fix_tests.inc).
+        const std::vector<std::wstring> own = {L"C:\\Users\\x\\AppData\\Local\\Hovercraft Audio\\updates",
+                                               L"C:\\Program Files\\Hovercraft Audio\\updates",
+                                               L"C:\\Users\\x\\AppData\\Local\\Audio Router\\updates"};
+        CHECK(ar::IsDownloadedSetup(L"C:\\Users\\x\\AppData\\Local\\Hovercraft Audio\\updates\\HovercraftAudio-Setup-0.3.4.exe", own));
+        CHECK(ar::IsDownloadedSetup(L"C:\\Program Files\\Hovercraft Audio\\updates\\HovercraftAudio-Setup-0.3.4.exe", own));
+        CHECK(ar::IsDownloadedSetup(L"C:\\Users\\x\\AppData\\Local\\Audio Router\\updates\\AudioRouter-Setup-0.3.4.exe", own));
+        CHECK(!ar::IsDownloadedSetup(L"C:\\Users\\x\\Downloads\\HovercraftAudio-Setup-0.3.4.exe", own));
+        CHECK(!ar::IsDownloadedSetup(L"C:\\Program Files\\Hovercraft Audio\\hovercraft_audio_setup.exe", own));
+        CHECK(!ar::IsDownloadedSetup(L"C:\\Program Files\\Hovercraft Audio\\updates\\something-else.exe", own));
         fs::remove_all(dir, ec);
     }
 

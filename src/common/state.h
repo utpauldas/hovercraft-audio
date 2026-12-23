@@ -187,6 +187,21 @@ inline bool DirectMicrophone(const DeviceChoice& c, bool standIn) {
     return c.capture == 1;
 }
 
+// Whether a build can run on that kind of device: Windows sound and ASIO
+// always, the silent test clock ("null") in dev builds only. device.txt was
+// read that way already; "device null" on the pipe and --device null were not,
+// so on an installed release every app went silent with an "ok", and the
+// interface chosen before was written over (audit of 1.2.0, RTR-6 / DEV-3).
+#if defined(AR_RELEASE) && AR_RELEASE
+constexpr bool kReleaseBuild = true;
+#else
+constexpr bool kReleaseBuild = false;
+#endif
+
+inline bool DeviceKindUsable(const std::string& kind, bool releaseBuild = kReleaseBuild) {
+    return kind == "wasapi" || kind == "asio" || (kind == "null" && !releaseBuild);
+}
+
 inline DeviceChoice ParseDeviceFile(const std::string& text) {
     DeviceChoice c;
     std::string kind, name;

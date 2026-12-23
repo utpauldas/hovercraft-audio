@@ -58,11 +58,75 @@ struct RestartAsk {
 };
 
 // ---------------------------------------------------------------------------
-// The text an app gets when it asks for another sample rate (Hovercraft Audio
-// never changes a device's rate). On Windows sound there is no device settings
-// window to name (1.0.0 bug round, 2026-12-13).
+// A restart request sent a moment later from a thread of ours (driver.cpp
+// RestartSoon) called the app's callbacks 300 ms after the driver's own call
+// had returned, with nothing that tied it to the driver or to those callbacks:
+// an app that had let go of its buffers, or of the driver, by then was called
+// through a pointer it may have freed (audit of 1.2.0, DRV-3). The driver
+// keeps one gate for the callbacks such requests go through and closes it
+// when they end; the thread calls only through a gate still open.
+class CallGate {
+public:
+    // A thread of ours about to call the app: true if it still may (then
+    // Leave after the call). Counted BEFORE the gate is looked at, and Close
+    // looks the other way round: one of the two always sees the other.
+    bool Enter() {
+        calls_.fetch_add(1, std::memory_order_seq_cst);
+        if (open_.load(std::memory_order_seq_cst)) {
+            Mine() = this;
+            return true;
+        }
+        calls_.fetch_sub(1);
+        return false;
+    }
+    void Leave() {
+        Mine() = nullptr;
+        calls_.fetch_sub(1);
+    }
+    // No call through it from now on. A call under way on another thread is
+    // waited for, up to waitMs (never for ever: the app's own thread may be the
+    // one that call waits for); one on this very thread (the app closes the
+    // driver from inside our call) is not. False: one was still under way.
+    bool Close(uint32_t waitMs = 2000) {
+        open_.store(false, std::memory_order_seq_cst);
+        const int mine = Mine() == this ? 1 : 0;
+        for (uint32_t i = 0; calls_.load(std::memory_order_seq_cst) > mine; ++i) {
+            if (i >= waitMs) return false;
+            Sleep(1);
+        }
+        return true;
+    }
+
+private:
+    // The gate this thread is inside a call of (null: none).
+    static const CallGate*& Mine() {
+        thread_local const CallGate* g = nullptr;
+        return g;
+    }
+    std::atomic<bool> open_{true};
+    std::atomic<int> calls_{0};
+};
+
+// ---------------------------------------------------------------------------
+// An app on the router whose generation changed (the router opened its device
+// again): its buffers still fit when the router runs at their rate and size
+// (again). They are its own slot's, so it plays on with them, no restart
+// (audit of 1.2.0, DRV-1: the router went to another buffer and came back, and
+// an app that does not restart when asked stayed silent for good).
+inline bool FitsBuffers(uint32_t routerRate, uint32_t routerFrames, uint32_t buffersRate, uint32_t buffersFrames) {
+    if (routerFrames > static_cast<uint32_t>(kMaxFrames)) routerFrames = kMaxFrames;
+    return buffersRate != 0 && buffersFrames != 0 && routerRate == buffersRate && routerFrames == buffersFrames;
+}
+
+// ---------------------------------------------------------------------------
+// The text an app gets when it asks for another sample rate (an app never
+// changes it: it is one rate for every app). On an interface both places that
+// set it are named: Hovercraft Audio's Settings tab (the interface is then set
+// to the rate chosen there) and the interface's own settings window (the text
+// named only that one: audit of 1.2.0, DEV-11). On Windows sound there is no
+// device settings window to name (1.0.0 bug round, 2026-12-13).
 inline const char* RateRefusalText(bool asio) {
-    return asio ? "The sample rate is the interface's own setting: change it in its settings window."
+    return asio ? "The sample rate is the same for every app: change it in Hovercraft Audio's Settings or the interface's settings window."
                 : "The sample rate is Windows' setting: change it in Hovercraft Audio's Settings or Windows' Sound settings.";
 }
 

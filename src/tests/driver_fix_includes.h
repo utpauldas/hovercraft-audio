@@ -1,12 +1,16 @@
 // Headers the driver fix tests need (1.0.0 bug round, 2026-12-13). Included at the top of unit_tests.cpp.
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "../common/sample_format.h"
 #include "../driver/driver_logic.h"
 #include "../router/asio_util.h"
+#include "../router/drift_buffer.h"
 
 namespace drvfix {
 

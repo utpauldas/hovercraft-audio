@@ -6,8 +6,11 @@
 //
 // The router opens the driver as any ASIO host does and takes the driver's own
 // sample rate and buffer size (set in its own control panel), so every app on
-// Hovercraft Audio runs at what the interface runs at. Its sample rate is never
-// changed from here: that is the owner's own setting.
+// Hovercraft Audio runs at what the interface runs at. When a rate or a buffer
+// was chosen in Hovercraft Audio's Settings, Open sets the interface to that
+// rate, if it takes it, and asks for the nearest buffer it offers (owner,
+// 2026-12-13). (This said its rate is never changed from here: audit of 1.2.0,
+// DEV-11.)
 //
 // The same code opens the device inside an app when no router runs ("straight
 // to the device", src/driver/driver.cpp): then the app's thread is the one that
@@ -294,9 +297,14 @@ public:
             ASIOChannelInfo ci{};
             ci.channel = infos_[i].channelNum;
             ci.isInput = infos_[i].isInput;
-            if (drv_->getChannelInfo(&ci) == ASE_OK) types_[i] = ci.type;
-            if (!BytesOf(types_[i])) {
-                error = "'" + Utf8(name_) + "' uses a sample format Hovercraft Audio does not know (" + std::to_string(types_[i]) + ")";
+            // A channel it does not answer for is never taken as 32-bit float (it
+            // was: audit of 1.2.0, DEV-9): the interface is not opened then.
+            const bool answered = drv_->getChannelInfo(&ci) == ASE_OK;
+            if (answered) types_[i] = ci.type;
+            const std::string why = ChannelFormatError(Utf8(name_), infos_[i].isInput == ASIOTrue, infos_[i].channelNum, answered,
+                                                       types_[i], answered ? BytesOf(types_[i]) : 0);
+            if (!why.empty()) {
+                error = why;
                 Close();
                 return false;
             }

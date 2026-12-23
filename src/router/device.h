@@ -128,6 +128,22 @@ struct DefaultFollow {
     }
 };
 
+// An ASIO interface's answer about one channel's sample format (its
+// getChannelInfo), as Open takes it: why the interface cannot be opened, or
+// empty. answered: the call worked; type: what it said; bytes: the size of one
+// sample of that type (0: a format Hovercraft Audio does not know). A channel
+// the interface did not answer for was taken as 32-bit float: buffers that are
+// really whole numbers then play float bit patterns, full-scale noise (audit
+// of 1.2.0, DEV-9). Never a guess now: it is not opened, and says why.
+inline std::string ChannelFormatError(const std::string& driver, bool input, long channel, bool answered, long type,
+                                      uint32_t bytes) {
+    if (!answered)
+        return "'" + driver + "' does not say the sample format of its " + (input ? "input " : "output ") +
+               std::to_string(channel + 1);
+    if (!bytes) return "'" + driver + "' uses a sample format Hovercraft Audio does not know (" + std::to_string(type) + ")";
+    return {};
+}
+
 std::unique_ptr<Device> MakeNullDevice();
 std::unique_ptr<Device> MakeWasapiDevice();
 std::unique_ptr<Device> MakeAsioDevice();

@@ -17,6 +17,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -1235,7 +1236,7 @@ inline std::string VersionTip(const std::string& window, const std::string& rout
     std::string t = "Hovercraft Audio " + window + ".";
     if (!router.empty() && router != window)
         t += " The Hovercraft Audio running now is " + router + ": it becomes " + window +
-             " when it is turned off and on again (the switch on the left).";
+             " when it is turned off and on again (the ON/OFF switch at the right).";
     return t;
 }
 
@@ -1302,7 +1303,35 @@ inline std::string FramesText(int frames, int rate) {
 struct Link {
     float gainDb = 0.0f;               // the link's level, added to each member's own
     std::vector<std::string> members;  // CableKey of each linked cable
+    // Each member's own level, in the members' order; not a number where it is
+    // not known (a link from a file of 1.2.0 or older: SyncOwnLevels works it out).
+    // It was never kept, only worked out as the route's level less the link's:
+    // once their sum had met the slider's end (-60 or +12 dB) it was lost, and
+    // the link moved back played quiet cables far louder (audit of 1.2.0, GUI-1).
+    std::vector<float> own;
 };
+
+// A level to 0.1 dB, as LevelToSend rounds it, but not kept within the slider.
+inline float LevelRound(float db) { return std::round(db * 10.0f) / 10.0f; }
+
+// A linked cable's own level as kept with its link; `otherwise` when it is not.
+inline float KeptOwnLevel(const Link& l, const std::string& key, float otherwise) {
+    for (size_t i = 0; i < l.members.size() && i < l.own.size(); ++i)
+        if (l.members[i] == key && std::isfinite(l.own[i])) return l.own[i];
+    return otherwise;
+}
+
+// ...or, not kept, as it was worked out before: what its route plays at less
+// the link's level. What the cable's own slider shows.
+inline float OwnLevel(const Link& l, const std::string& key, float routeDb) { return KeptOwnLevel(l, key, routeDb - l.gainDb); }
+
+// A cable's own level set (its own slider, or as it is linked): kept as given,
+// also where its sum with the link's level meets the slider's end.
+inline void SetOwnLevel(Link& l, const std::string& key, float db) {
+    l.own.resize(l.members.size(), std::numeric_limits<float>::quiet_NaN());
+    for (size_t i = 0; i < l.members.size(); ++i)
+        if (l.members[i] == key) l.own[i] = db;
+}
 
 // A cable as the router tells it apart: its two sides and channels
 // ("virtualdj/out:1>dev/out:1"), the same for every copy of a program.
@@ -1322,6 +1351,9 @@ inline int LinkOf(const std::vector<Link>& links, const std::string& key) {
 
 // The links as comment lines (the router skips them): kept with the routes in
 // undo steps and presets, so taking back a change takes back its link too.
+// After a link's line, one with its cables' own levels in the same order
+// ("# linkown", "?" for one not known; audit of 1.2.0, GUI-1). A window of
+// 1.2.0 or older skips that line and works the own levels out as it always did.
 inline std::string LinksText(const std::vector<Link>& links) {
     std::string out;
     for (const Link& l : links) {
@@ -1331,50 +1363,96 @@ inline std::string LinksText(const std::vector<Link>& links) {
         out += g;
         for (const std::string& m : l.members) out += "\t" + m;
         out += "\n";
+        if (l.own.empty() || l.own.size() != l.members.size()) continue;
+        out += "# linkown";
+        for (float o : l.own) {
+            std::snprintf(g, sizeof g, "%g", o);
+            out += std::string("\t") + (std::isfinite(o) ? g : "?");
+        }
+        out += "\n";
     }
     return out;
 }
 
+// A file without own levels (a preset or ini of 1.2.0 or older) loads as
+// before: its links' own levels are not known, and SyncOwnLevels works them out.
 inline std::vector<Link> ParseLinks(const std::string& text) {
     std::vector<Link> out;
     std::istringstream in(text);
     std::string line;
+    bool linkBefore = false;  // the line before this one was a link's: its own levels may follow
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("# link\t", 0) != 0) continue;
+        const bool ownLine = linkBefore && line.rfind("# linkown\t", 0) == 0;
+        linkBefore = false;
+        if (!ownLine && line.rfind("# link\t", 0) != 0) continue;
         std::vector<std::string> v;
-        std::istringstream parts(line.substr(7));
+        std::istringstream parts(line.substr(ownLine ? 10 : 7));
         std::string part;
         while (std::getline(parts, part, '\t'))
             if (!part.empty()) v.push_back(part);
+        if (ownLine) {
+            Link& l = out.back();
+            if (v.size() != l.members.size()) continue;  // (not this link's: as if there were none)
+            for (const std::string& o : v) {
+                char* end = nullptr;
+                const float db = std::strtof(o.c_str(), &end);
+                l.own.push_back(end != o.c_str() && !*end && std::isfinite(db) ? db : std::numeric_limits<float>::quiet_NaN());
+            }
+            continue;
+        }
         if (v.size() < 3) continue;  // a level and two cables at least
         Link l;
         l.gainDb = std::clamp(std::strtof(v[0].c_str(), nullptr), kLevelMin, kLevelMax);
         l.members.assign(v.begin() + 1, v.end());
         out.push_back(l);
+        linkBefore = true;
+    }
+    return out;
+}
+
+// The chosen cables, one for each cable the router tells apart: the cables of
+// two copies of one program are drawn twice and are one route (CableKey).
+// Linked as drawn, the same route was written twice, and played twice as loud
+// (audit of 1.2.0, GUI-7).
+template <class B>
+std::vector<Cable> DistinctCables(const std::vector<B>& boxes, const std::vector<Cable>& cables) {
+    std::vector<Cable> out;
+    std::set<std::string> seen;
+    for (const Cable& c : cables) {
+        const std::string key = CableKey(boxes, c);
+        if (!key.empty() && seen.insert(key).second) out.push_back(c);
     }
     return out;
 }
 
 // The routes with each given cable on a route of its own at the given level
-// (the other channels of a route it shared keep theirs).
+// (the other channels of a route it shared keep theirs). A cable given twice
+// (the same one of two copies of a program) gets one route, at the first level.
 template <class B>
 std::vector<ar::Route> WithOwnLevels(const std::vector<B>& boxes, const std::vector<ar::Route>& routes, const std::vector<Cable>& cables,
                                      const std::vector<float>& gains) {
     std::vector<ar::Route> out = WithoutCables(boxes, routes, cables).routes;
-    for (size_t i = 0; i < cables.size() && i < gains.size(); ++i)
+    std::set<std::string> made;
+    for (size_t i = 0; i < cables.size() && i < gains.size(); ++i) {
+        if (!made.insert(CableKey(boxes, cables[i])).second) continue;
         for (const ar::Route& r : RoutesFor(boxes, std::vector<PortPair>{{cables[i].from, cables[i].to}}, LevelToSend(gains[i])))
             out.push_back(r);
+    }
     return out;
 }
 
-// Takes cables out of the links (disconnected): a link left with fewer than
-// two cables ends.
+// Takes cables out of the links (disconnected), their own levels with them: a
+// link left with fewer than two cables ends.
 inline std::vector<Link> WithoutMembers(std::vector<Link> links, const std::vector<std::string>& keys) {
-    for (Link& l : links)
-        l.members.erase(std::remove_if(l.members.begin(), l.members.end(),
-                                       [&](const std::string& m) { return std::find(keys.begin(), keys.end(), m) != keys.end(); }),
-                        l.members.end());
+    for (Link& l : links) {
+        if (l.own.size() != l.members.size()) l.own.clear();
+        for (size_t i = l.members.size(); i-- > 0;) {
+            if (std::find(keys.begin(), keys.end(), l.members[i]) == keys.end()) continue;
+            l.members.erase(l.members.begin() + static_cast<std::ptrdiff_t>(i));
+            if (!l.own.empty()) l.own.erase(l.own.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+    }
     links.erase(std::remove_if(links.begin(), links.end(), [](const Link& l) { return l.members.size() < 2; }), links.end());
     return links;
 }
@@ -1387,14 +1465,165 @@ inline std::string RouteKey(const ar::Route& r) {
 }
 
 // A link's level moved from `oldDb` to `newDb`: every route of it (open apps or
-// not) plays at its own level plus the new link level.
+// not) plays at its own level plus the new link level, kept within the
+// slider. The own level is the one kept with the link (audit of 1.2.0, GUI-1:
+// taken from the route, it was gone once the sum had met -60 or +12 dB, and
+// the link moved back played the cable louder); only where none is kept is it
+// the route's level less the old link level, as before.
 inline std::vector<ar::Route> WithLinkLevel(std::vector<ar::Route> routes, const Link& l, float oldDb, float newDb) {
     for (ar::Route& r : routes) {
         const std::string k = RouteKey(r);
         if (!k.empty() && std::find(l.members.begin(), l.members.end(), k) != l.members.end())
-            r.gainDb = LevelToSend(r.gainDb - oldDb + newDb);
+            r.gainDb = LevelToSend(KeptOwnLevel(l, k, r.gainDb - oldDb) + newDb);
     }
     return routes;
 }
+
+// The links' own levels made to agree with the routes the router has: a cable
+// whose own level is not known (a file of 1.2.0 or older), or whose route no
+// longer plays at its own level plus its link's (the routes were changed from
+// outside the window, with hovercraft_audio_ctl), gets the route's level less
+// the link's, as it was always worked out: the router is the one to believe.
+// A cable whose route is not there (its routes were taken out from outside)
+// keeps what it has. True when something changed (the window then saves it).
+inline bool SyncOwnLevels(std::vector<Link>& links, const std::vector<ar::Route>& routes) {
+    std::vector<std::string> keys;
+    for (const ar::Route& r : routes) keys.push_back(RouteKey(r));
+    bool changed = false;
+    for (Link& l : links) {
+        if (l.own.size() != l.members.size()) l.own.assign(l.members.size(), std::numeric_limits<float>::quiet_NaN());
+        for (size_t i = 0; i < l.members.size(); ++i) {
+            const auto it = std::find(keys.begin(), keys.end(), l.members[i]);
+            if (it == keys.end()) continue;
+            const float plays = routes[static_cast<size_t>(it - keys.begin())].gainDb;
+            float& own = l.own[i];
+            if (std::isfinite(own) && std::fabs(LevelToSend(own + l.gainDb) - plays) < 0.05f) continue;
+            const float worked = LevelRound(plays - l.gainDb);
+            if (std::isfinite(own) && std::fabs(own - worked) < 0.05f) continue;  // (a route outside the slider: nothing more to learn)
+            own = worked;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// ---------------------------------------------------------------------------
+// A box's own name (owner, 2026-12-23): any box (an app, Device in, Device out,
+// an app's sound) may be given a name of the user's own: "Mixer" for Ableton
+// Live's box, "Mic" for the device's inputs. Only the window shows it. The
+// router, the routes, presets, hovercraft_audio_ctl and the Log keep the real
+// name, so cables and the way apps are told apart stay exactly as they are.
+// Kept in the window's ini by the box's key, as its place is: it stays when
+// the app is closed and comes back, and is no part of a preset.
+
+constexpr size_t kBoxNameMax = 40;
+
+// A name is in English letters, digits and the usual signs (owner, 2026-12-23:
+// "only english name"): the window draws no joined writing, so a name in
+// Bengali, say, came out with its vowel signs in the wrong places.
+inline bool BoxNameChar(unsigned int c) { return c >= 0x20 && c <= 0x7E; }
+
+// How many bytes of `s` hold its first `maxChars` letters (UTF-8): never the
+// first part of a letter alone.
+inline size_t Utf8Prefix(const std::string& s, size_t maxChars) {
+    size_t at = 0, n = 0;
+    while (at < s.size() && n < maxChars) {
+        ++at;
+        while (at < s.size() && (static_cast<unsigned char>(s[at]) & 0xC0) == 0x80) ++at;
+        ++n;
+    }
+    return at;
+}
+
+// A typed name made fit to keep: a tab or line break is a space (the ini has
+// one line for it, with tabs between its parts), letters of other writings
+// are left out (BoxNameChar), no spaces at its ends, at most kBoxNameMax
+// letters. Empty: no name of its own.
+inline std::string CleanBoxName(std::string name) {
+    std::string kept;
+    for (const char ch : name) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7f) kept += ' ';
+        else if (BoxNameChar(c)) kept += ch;
+    }
+    name = kept;
+    const auto trim = [](std::string& t) {
+        while (!t.empty() && t.back() == ' ') t.pop_back();
+        size_t lead = 0;
+        while (lead < t.size() && t[lead] == ' ') ++lead;
+        t.erase(0, lead);
+    };
+    trim(name);
+    name.resize(Utf8Prefix(name, kBoxNameMax));
+    trim(name);
+    return name;
+}
+
+// The name a box shows: the user's own for it, or else its real one.
+inline std::string ShownBoxName(const std::map<std::string, std::string>& names, const std::string& key, const std::string& real) {
+    const auto it = names.find(key);
+    return it == names.end() || it->second.empty() ? real : it->second;
+}
+
+// What a name typed for a box becomes: empty when the box goes back to its real
+// name (nothing typed, or the real name itself), else the name to keep.
+inline std::string BoxNameToKeep(const std::string& typed, const std::string& real) {
+    // (The real name as the field held it, also one with letters a name of the
+    // user's own may not have: left as it is, it is no new name.)
+    if (typed == real || typed == real.substr(0, Utf8Prefix(real, kBoxNameMax))) return std::string();
+    const std::string name = CleanBoxName(typed);
+    return name == CleanBoxName(real) ? std::string() : name;
+}
+
+// The ini's line for it: "name", the box's key, the name, with tabs between.
+inline std::string BoxNameLine(const std::string& key, const std::string& name) { return "name\t" + key + "\t" + name; }
+
+// False for any other line, and for one with no key or no name left.
+inline bool ParseBoxNameLine(const std::string& line, std::string& key, std::string& name) {
+    if (line.rfind("name\t", 0) != 0) return false;
+    const size_t tab = line.find('\t', 5);
+    if (tab == std::string::npos || tab == 5) return false;
+    const std::string kept = CleanBoxName(line.substr(tab + 1));
+    if (kept.empty()) return false;
+    key = line.substr(5, tab - 5);
+    name = kept;
+    return true;
+}
+
+// A renamed box's tooltip and menu say both names: the real one is the one to
+// look for in the routes, the presets and the Log.
+inline std::string RenamedLine(const std::string& shown, const std::string& real) {
+    return "Shown as \"" + shown + "\". Its real name: " + real + ".";
+}
+
+// What is said when a name was typed for a box (`name` empty: taken away
+// again; `real` empty: the box is not there now).
+inline std::string RenameMessage(const std::string& name, const std::string& real) {
+    if (name.empty()) return "The box shows its real name again" + (real.empty() ? std::string(".") : ": " + real + ".");
+    return "The box is shown as \"" + name + "\" now" + (real.empty() ? std::string(".") : "; its real name is " + real + ".") +
+           " Only the window shows the new name: cables, presets and the Log are as before.";
+}
+
+// ---------------------------------------------------------------------------
+// Small things of the window that can be checked without a screen
+
+// Where a font of Windows is: in the Fonts folder as Windows itself names it,
+// or, that not known, "Fonts" in Windows' own folder; empty when neither is
+// known. "C:\Windows\Fonts" was written into the window: with Windows on
+// another drive no font was found, and the bold one, missing, was used all the
+// same (audit of 1.2.0, GUI-3).
+inline std::wstring FontFile(const std::wstring& fontsDir, const std::wstring& windowsDir, const std::wstring& name) {
+    if (!fontsDir.empty()) return fontsDir + L"\\" + name;
+    if (!windowsDir.empty()) return windowsDir + L"\\Fonts\\" + name;
+    return {};
+}
+
+// What the Update panel says about Windows' own question before the setup
+// starts. Windows asks only when Hovercraft Audio runs as the user: run as
+// administrator (User Account Control off, or started so) the setup starts
+// without a question, and the window cannot tell which it is. It promised
+// the question (audit of 1.2.0, UPD-5).
+inline constexpr const char* kUpdateMayAsk = "Windows may ask you to allow it: say \"Yes\".";
+inline constexpr const char* kUpdateIfAsked = "If Windows asks you to allow it, say \"Yes\".";
 
 }  // namespace ar::gui

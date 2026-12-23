@@ -30,8 +30,11 @@
 // Who holds the device is kept in a small table (protocol.h DirectTable), so the
 // router never opens the device while an app still holds it.
 //
-// The driver never starts the router (it starts from its icon), and never
-// changes a device's sample rate (that is the owner's own setting).
+// The driver never starts the router (it starts from its icon). An app never
+// changes the sample rate through it: the rate is the device's own, or the one
+// chosen in Hovercraft Audio's Settings (device.txt), which an interface is set
+// to when it is opened, here as in the router (audit of 1.2.0, DEV-11: this
+// said the driver never changes a device's rate).
 #include <windows.h>
 #include <avrt.h>
 #include <mmsystem.h>
@@ -165,24 +168,42 @@ void EndPinnedThread(HMODULE m) {
 std::atomic<uint32_t> g_failedRouter{0};
 std::atomic<bool> g_failedForGood{false};  // it is of another version: never again
 
+// What a restart request on its way (RestartSoon, below) shares with the driver
+// that sent it: the gate, which the driver closes when the app lets go of its
+// buffers or of the driver (nothing is called after that), and the callbacks
+// the app gave last (never an older set, which it need not keep). The request
+// used to call the pointer it was started with, 300 ms later, whatever the app
+// had done meanwhile (audit of 1.2.0, DRV-3).
+struct RestartAsks {
+    CallGate gate;  // driver_logic.h
+    std::atomic<ASIOCallbacks*> cb{nullptr};
+};
+
 // Asks an app to restart its audio a moment later, from a thread of ours: for
 // a createBuffers that had to refuse (the device changed under it), where the
 // app's own call is still running.
-void RestartSoon(ASIOCallbacks* cb) {
-    if (!cb || !cb->asioMessage) return;
+void RestartSoon(std::shared_ptr<RestartAsks> asks) {
+    if (!asks) return;
     struct Arg {
-        ASIOCallbacks* cb;
+        std::shared_ptr<RestartAsks> asks;
         HMODULE mod;
     };
-    auto* a = new Arg{cb, PinModule()};
+    auto* a = new Arg{std::move(asks), PinModule()};
     HANDLE t = CreateThread(
         nullptr, 0,
         [](void* p) -> DWORD {
-            Arg a = *static_cast<Arg*>(p);
+            Arg a = std::move(*static_cast<Arg*>(p));
             delete static_cast<Arg*>(p);
             Sleep(300);
-            a.cb->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
-            EndPinnedThread(a.mod);
+            if (a.asks->gate.Enter()) {
+                ASIOCallbacks* cb = a.asks->cb.load();
+                if (cb && cb->asioMessage) cb->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+                a.asks->gate.Leave();
+            }
+            // (Let go of here: the thread may end inside EndPinnedThread.)
+            const HMODULE mod = a.mod;
+            a.asks.reset();
+            EndPinnedThread(mod);
             return 0;
         },
         a, 0, nullptr);
@@ -702,6 +723,7 @@ class Driver final : public IASIO {
 public:
     Driver() { ++g_objects; }
     ~Driver() {
+        EndRestartAsks();  // no restart request reaches the app from here on (audit of 1.2.0, DRV-3)
         if (buffersReady_) disposeBuffers();
         // Asked about one rate, told no, and closed without playing (FL Studio):
         // the router says it in the window (rates.h RateToTell).
@@ -831,7 +853,7 @@ public:
                 g_noSharing.store(true);
                 ForgetLook();
                 DLog("'%s' would not play for two apps at once: Windows sound stands in from now on", choice_.name.c_str());
-                RestartSoon(callbacks_);
+                AskSoon(callbacks_);
             }
             return ASE_HWMalfunction;
         }
@@ -977,6 +999,9 @@ public:
         if (!callbacks || !bufferInfos || numChannels < 0) return ASE_InvalidParameter;
         std::lock_guard<std::recursive_mutex> lock(modeMu_);
         if (buffersReady_) disposeBuffers();
+        // A restart request still on its way (RestartSoon) goes to the callbacks
+        // given now, never to an older set the app need not keep (audit of 1.2.0, DRV-3).
+        if (restartAsks_) restartAsks_->cb.store(callbacks);
         // A router may have come or gone since init: play the way it is now.
         if (!EnsureMode()) return ASE_NotPresent;
         // The router's generation BEFORE its rate and buffer are looked at, and
@@ -1002,7 +1027,7 @@ public:
                  mode_ == Mode::Direct ? "direct" : "routed", rate);
             toldRate_ = 0;
             if (mode_ == Mode::Direct) ReleaseHolder();
-            RestartSoon(callbacks);
+            AskSoon(callbacks);
             return ASE_InvalidMode;
         }
         for (long i = 0; i < numChannels; ++i) {
@@ -1050,7 +1075,12 @@ public:
 
     ASIOError disposeBuffers() override {
         std::lock_guard<std::recursive_mutex> lock(modeMu_);
+        // (No buffers: a host tidying up after a createBuffers that refused, as
+        // JUCE does. The restart request on its way stays: it brings that host back.)
         if (!buffersReady_) return mode_ == Mode::None ? ASE_NotPresent : ASE_OK;
+        // The app's callbacks end with its buffers: no restart request still on
+        // its way (RestartSoon) reaches them after this (audit of 1.2.0, DRV-3).
+        EndRestartAsks();
         if (running_.load()) stop();
         if (mode_ == Mode::Direct && GetCurrentThreadId() == cbThread_.load()) {
             // From inside the app's own callback: the buffers are in use right
@@ -1157,8 +1187,27 @@ private:
     // it should come back with (driver_logic.h RestartAsk; 1.0.0 bug round,
     // 2026-12-13): a host that keeps its buffer size is not asked for ever.
     void RestartOnce(ASIOCallbacks* cb, uint32_t gen, uint32_t frames, uint32_t rate) {
-        if (restartAsk_.Should(mode_ == Mode::Routed, gen, frames, rate)) RestartSoon(cb);
+        if (restartAsk_.Should(mode_ == Mode::Routed, gen, frames, rate)) AskSoon(cb);
         else DLog("createBuffers: the app was asked to restart for this already, and came back the same: not asked again");
+    }
+
+    // A restart request a moment later (RestartSoon), to these callbacks, through
+    // the gate this driver closes when they end (EndRestartAsks).
+    void AskSoon(ASIOCallbacks* cb) {
+        if (!cb || !cb->asioMessage) return;
+        if (!restartAsks_) restartAsks_ = std::make_shared<RestartAsks>();
+        restartAsks_->cb.store(cb);
+        RestartSoon(restartAsks_);
+    }
+
+    // The app let go of its buffers, or of the driver: a restart request still
+    // on its way is not sent any more, and one being sent right now (on another
+    // thread) is waited for, so nothing of the app's is called after this
+    // returns (audit of 1.2.0, DRV-3).
+    void EndRestartAsks() {
+        if (!restartAsks_) return;
+        restartAsks_->gate.Close();
+        restartAsks_.reset();
     }
 
     uint32_t CurrentFrames() const {
@@ -1170,8 +1219,9 @@ private:
         return rate_;
     }
 
-    // The rate is an ASIO interface's (its own settings window sets it), not
-    // Windows sound's. Through the router: the device chosen for it.
+    // The rate is an ASIO interface's (Hovercraft Audio's Settings or its own
+    // settings window set it), not Windows sound's. Through the router: the
+    // device chosen for it.
     bool PlaysOnInterface() const {
         if (mode_ == Mode::Direct) return engine_ ? engine_->IsAsio() : choice_.kind == "asio" && !standIn_;
         DeviceChoice c;
@@ -1871,6 +1921,29 @@ private:
                 else if (MoveBackToDevice())
                     break;  // this thread ends
             }
+            if (gen != lastGeneration_ && !internal_.load() &&
+                FitsBuffers(hdr_->sampleRate.load(), hdr_->bufferFrames.load(), buffersRate_, buffersFrames_)) {
+                // Joined the router, which went to another rate or buffer and is back
+                // at this app's own (Windows sound stood in for the interface for a
+                // minute; a buffer set and set back in Settings): the generation is
+                // higher, the format the app's again. An app that does not restart
+                // when asked (butt) was left silent for good, as only an app the
+                // driver moved itself was looked at above (audit of 1.2.0, DRV-1;
+                // the owner's stream, 2026-12-22). Its buffers are its own slot's
+                // and fit again: on as before, and no restart asked for this one.
+                // This cycle is still answered with silence, on time; then the line
+                // for the log (a file); the app is called again from the next cycle.
+                const uint64_t c = slot_->goCycle.load(std::memory_order_acquire);
+                if (slot_->doneCycle.load() != c) {
+                    AnswerWithSilence(*slot_, c, hdr_->bufferFrames.load());
+                    lastCycle_ = c;
+                    SetEvent(done_);
+                }
+                lastGeneration_ = gen;
+                DLog("Hovercraft Audio runs at this app's rate and buffer again (%u Hz, %u frames): it plays on, without a "
+                     "restart", buffersRate_, buffersFrames_);
+                continue;
+            }
             if (gen != lastGeneration_) {
                 // Rate or buffer size changed under us: the app must start again.
                 if (resetFor != gen) {
@@ -2367,7 +2440,8 @@ private:
         if (routerThere) {
             DeviceChoice c;
             if (ReadDeviceFile(StateDir(), c) && c.found && c.kind == "asio") {
-                DLog("the app did not restart when asked; Hovercraft Audio has the interface: it stays silent until it restarts");
+                DLog("the app did not restart when asked; Hovercraft Audio has the interface: it stays silent until it restarts, "
+                     "or until Hovercraft Audio runs at its rate and buffer again");
                 return Move::No;
             }
         }
@@ -2621,6 +2695,7 @@ private:
     bool madeBuffers_ = false;              // it made its buffers once (it plays)
     bool saidYes_ = false;                  // a rate it asked about would do
     RestartAsk restartAsk_;                 // the format a refusing createBuffers last asked a restart for
+    std::shared_ptr<RestartAsks> restartAsks_;  // restart requests on their way (RestartSoon): their gate and callbacks
     std::atomic<ULONGLONG> roomLookAt_{0};
     std::atomic<bool> roomSeen_{false};
     bool refusedForGood_ = false;           // the last join failed for good (another version)

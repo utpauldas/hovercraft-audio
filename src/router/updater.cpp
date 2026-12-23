@@ -153,7 +153,9 @@ bool SaveLocked(const upd::State& s) {
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (f == INVALID_HANDLE_VALUE) return false;
         DWORD wrote = 0;
-        const bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &wrote, nullptr) && wrote == text.size();
+        // (On the disk before it takes the old file's place: audit of 1.2.0, RTR-8.)
+        const bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &wrote, nullptr) && wrote == text.size() &&
+                        FlushFileBuffers(f);
         CloseHandle(f);
         if (!ok) {
             DeleteFileW(tmp.c_str());
@@ -580,10 +582,13 @@ void DoInstall() {
         return;
     }
     CreateDirectoryW(dir.c_str(), nullptr);
-    const std::wstring file = dir + L"\\HovercraftAudio-Setup-" + Wide(dl.version) + L".exe";
-    const std::wstring part = file + L".part";
-    // A setup downloaded before and still whole is used again.
-    if (FileMatches(file, dl) != Match::Yes) {
+    std::wstring file;
+    // (tries: 0 with the answer at hand, 1 after the one fresh look a stale answer gets: below.)
+    for (int tries = 0;; ++tries) {
+        file = dir + L"\\HovercraftAudio-Setup-" + Wide(dl.version) + L".exe";
+        const std::wstring part = file + L".part";
+        // A setup downloaded before and still whole is used again.
+        if (FileMatches(file, dl) == Match::Yes) break;
         Say(0, "downloading Hovercraft Audio " + dl.version + " (" + std::to_string(dl.size / 1024) + " KB) from " + HostOf(dl.url));
         std::string err;
         bool got = DownloadTo(dl, part, err);
@@ -600,31 +605,73 @@ void DoInstall() {
             }
             got = DownloadTo(dl, part, err);
         }
-        if (!got) {
-            DeleteFileW(part.c_str());
-            if (!g_stop.load()) Fail("the download did not finish: " + err + ". Nothing was changed: press Update to try again.");
-            return;
+        bool wrongFile = false;
+        if (got) {
+            SetJob("checking", 100);
+            const Match m = FileMatches(part, dl);
+            if (m == Match::CannotOpen) {
+                const DWORD e = GetLastError();
+                DeleteFileW(part.c_str());
+                Fail("the download could not be read back to check it (error " + std::to_string(e) +
+                     "; a virus scanner holding it?). Nothing was changed: press Update to try again.");
+                return;
+            }
+            wrongFile = m == Match::No;
+            if (!wrongFile) {
+                if (!MoveWithRetry(part, file)) {
+                    DeleteFileW(part.c_str());
+                    Fail("could not keep the download (error " + std::to_string(GetLastError()) + ").");
+                    return;
+                }
+                break;
+            }
         }
-        SetJob("checking", 100);
-        const Match m = FileMatches(part, dl);
-        if (m == Match::CannotOpen) {
-            const DWORD e = GetLastError();
-            DeleteFileW(part.c_str());
-            Fail("the download could not be read back to check it (error " + std::to_string(e) +
-                 "; a virus scanner holding it?). Nothing was changed: press Update to try again.");
-            return;
+        DeleteFileW(part.c_str());
+        if (g_stop.load()) return;
+        // The answer was stale: the server no longer has the setup it named
+        // (a newer version came out since that look), or another file came. It
+        // is dropped, the server is asked once more, and the download is tried
+        // once with what it says now. Before, every press used the same dead
+        // answer again (audit of 1.2.0, UPD-2).
+        if (upd::LookAgainOnce(tries, wrongFile, err)) {
+            Say(1, std::string(wrongFile ? "the file that came is not the setup the Update server named"
+                                         : "the setup the Update server named could not be had (" + err + ")") +
+                       ": asking the server again");
+            {
+                std::lock_guard<std::mutex> l(g_mu);
+                g_fresh = upd::Download{};  // never used again: without a new answer the next press looks first
+                g_job = "downloading";
+                g_percent = 0;
+            }
+            std::string lookErr;
+            const bool answered = DoCheck(true, true, &lookErr);
+            if (g_stop.load()) return;
+            if (!answered) {
+                Fail("the setup could not be downloaded, and the Update server could not be asked again where it is (" +
+                     (lookErr.empty() ? std::string("no answer") : lookErr) + "). Nothing was changed: press Update to try again.");
+                return;
+            }
+            bool usable;
+            {
+                std::lock_guard<std::mutex> l(g_mu);
+                usable = upd::UsableDownload(g_fresh, g_cfg.version, g_cfg.allowLocalHttp);
+                if (usable) dl = g_fresh;
+            }
+            if (!usable) {
+                Fail("the Update server names no newer setup now. Nothing was changed: press Look now a little later.");
+                return;
+            }
+            continue;
         }
-        if (m == Match::No) {
-            DeleteFileW(part.c_str());
+        if (wrongFile)
             Fail("the downloaded file is not the right one (its fingerprint or size does not match), so it was not "
                  "started. Nothing was changed.");
-            return;
-        }
-        if (!MoveWithRetry(part, file)) {
-            DeleteFileW(part.c_str());
-            Fail("could not keep the download (error " + std::to_string(GetLastError()) + ").");
-            return;
-        }
+        else if (upd::SetupGone(err))
+            // (After the fresh look too: pressing Update again would not help.)
+            Fail("the Update server does not have the setup it names (" + err + "). Nothing was changed: try again later.");
+        else
+            Fail("the download did not finish: " + err + ". Nothing was changed: press Update to try again.");
+        return;
     }
     // The very file that was checked is started: it is held open (no one may
     // write it) from its check until the setup runs.
@@ -698,8 +745,10 @@ void Worker() {
             check = g_wantCheck;
             g_wantInstall = g_wantCheck = false;
         }
-        if (install) DoInstall();
+        // Both asked for: the look first, so Update installs what the server
+        // says now, not what an earlier look said (audit of 1.2.0, UPD-11).
         if (check) DoCheck(true);
+        if (install) DoInstall();
         if (!install && !check) {
             // Once more a little after the start: right after an update the setup
             // that started this router still runs from that folder, and its file

@@ -32,8 +32,11 @@ int wmain(int argc, wchar_t** argv) {
         req += a;
     }
     if (req.empty()) {
+        // ("log <n>" is the lines after line n, not the last n: the text offered
+        // "log 50" as if it were the last fifty, audit of 1.2.0.)
         std::puts("hovercraft_audio_ctl <request>   (for example: status, routes, add \"<route>\", del <n>,\n"
-                  "                                 routes set < routes.txt, routes set routes.txt, log 50,\n"
+                  "                                 routes set < routes.txt, routes set routes.txt,\n"
+                  "                                 log 0 (the log's lines; log <n>: only those after line <n>),\n"
                   "                                 sounds, capture add chrome, capture del chrome, quit)");
         return 64;
     }

@@ -10,6 +10,7 @@
 //                [--restart-on-reset none|buffers|full] [--set-rate <hz>]
 //                [--send-nan 1-32] [--dispose-in-callback <n>]
 //                [--pause-at <s>:<ms>] [--only-ask <hz>]
+//                [--after-refusal release|dispose|tidy]
 //
 // The counting signal: output sample n carries ((position + n) & 0xFFFF) / 65536,
 // where position is the router's sample position. The receiver decodes it, so
@@ -36,6 +37,18 @@
 // paused: none expected).
 // In a restart mode, a first start (createBuffers) that fails is not the end:
 // it prints first_start_error and tries again as after a restart.
+// --after-refusal: asks for buffers of another size than the driver's, which
+// createBuffers refuses (refusal_result), and the driver then sends a restart
+// request a moment later. What the host does right after the refusal:
+//   release  lets go of the driver, as an app whose device failed to open;
+//   dispose  makes buffers of the right size (second_result) and lets go of
+//            them again;
+//   tidy     calls disposeBuffers with no buffers made, and keeps the driver.
+// Then it waits a second and prints late_reset=1 if the request came after
+// that. It must not after release or dispose (the app need not keep its
+// callbacks any longer); it must after tidy (it is what brings such an app back).
+// silent_at_end_ms (every run that plays): how long ago the last callback came
+// when the run ended. max_gap_ms only knows a silence that ended.
 #include <windows.h>
 #include <objbase.h>
 
@@ -440,6 +453,7 @@ int wmain(int argc, wchar_t** argv) {
     int looks = 0;  // --looks: only look, as PortAudio does (butt's settings)
     double pauseAt = 0;  // --pause-at
     double onlyAsk = 0;  // --only-ask
+    std::string afterRefusal;  // --after-refusal
     int pauseMs = 0;
     for (int i = 1; i < argc; ++i) {
         const std::wstring a = argv[i];
@@ -466,6 +480,13 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--outs") g_useOut = std::atoi(next().c_str());
         else if (a == L"--set-rate") setRate = std::atof(next().c_str());
         else if (a == L"--only-ask") onlyAsk = std::atof(next().c_str());
+        else if (a == L"--after-refusal") {
+            afterRefusal = next();
+            if (afterRefusal != "release" && afterRefusal != "dispose" && afterRefusal != "tidy") {
+                std::printf("error=--after-refusal takes release, dispose or tidy\n");
+                return 64;
+            }
+        }
         else if (a == L"--dispose-in-callback") g_disposeAt = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == L"--pause-at") {
             const std::string p = next();
@@ -562,9 +583,35 @@ int wmain(int argc, wchar_t** argv) {
         g_drv = nullptr;
         return 0;
     }
+    if (!afterRefusal.empty()) {
+        // Buffers of twice the driver's size: refused, and the driver asks for a
+        // restart 300 ms later, from a thread of its own.
+        ReadFormat();
+        ASIOBufferInfo b[2] = {{ASIOFalse, 0, {}}, {ASIOFalse, 1, {}}};
+        const ASIOError refused = g_drv->createBuffers(b, 2, g_frames * 2, &g_cb);
+        std::printf("refusal_result=%ld\n", static_cast<long>(refused));
+        if (afterRefusal == "release") {
+            g_drv->Release();
+            g_drv = nullptr;
+        } else if (afterRefusal == "dispose") {
+            const ASIOError made = g_drv->createBuffers(b, 2, g_frames, &g_cb);
+            std::printf("second_result=%ld\n", static_cast<long>(made));
+            g_drv->disposeBuffers();
+        } else {
+            g_drv->disposeBuffers();  // none were made
+        }
+        g_resetAsked = false;  // only a request that comes from here on counts
+        const int64_t until = NowQpc() + g_qf.QuadPart;
+        for (int64_t t = NowQpc(); t < until; t = NowQpc()) PumpFor(10);
+        std::printf("late_reset=%d\n", g_resetAsked.load() ? 1 : 0);
+        if (g_drv) g_drv->Release();
+        g_drv = nullptr;
+        CoUninitialize();
+        return 0;
+    }
     if (info) PrintInfo(g_drv);
     if (setRate > 0) {
-        // An app asking for another rate: Hovercraft Audio never changes a device's own.
+        // An app asking for another rate: an app never changes it through Hovercraft Audio.
         const ASIOError e = g_drv->setSampleRate(setRate);
         ASIOSampleRate after = 0;
         g_drv->getSampleRate(&after);
@@ -579,6 +626,7 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t callbacksAtDisposeRestart = 0, pauseCallbacks = 0;
     std::string clockBeforePause;
     long pauseStartResult = 0;
+    double silentAtEndMs = 0;
     if (seconds > 0) {
         const int64_t begin = NowQpc();
         const ASIOError e = StartStream();
@@ -637,6 +685,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         streamingAtEnd = g_streaming;
         clockNow = ClockSource(g_drv);
+        // Since the last callback (none at all: since the run began).
+        const int64_t last = g_lastQpc;
+        silentAtEndMs = static_cast<double>(NowQpc() - (last ? last : begin)) * 1000.0 / static_cast<double>(g_qf.QuadPart);
         StopStream();
     } else {
         clockNow = ClockSource(g_drv);
@@ -645,6 +696,7 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("callbacks=%llu\nexpected_callbacks=%.0f\nmax_gap_ms=%.2f\nreset_asked=%d\n",
                 static_cast<unsigned long long>(g_callbacks.load()), expected, g_maxGapMs, g_resetAsked.load() ? 1 : 0);
     std::printf("restarts=%d\nclock_source=%s\nfirst_clock_source=%s\n", g_restarts, clockNow.c_str(), firstClock.c_str());
+    if (seconds > 0) std::printf("silent_at_end_ms=%.2f\n", silentAtEndMs);
     std::printf("sample_type=%ld\n", g_sampleType);
     if (g_disposeAt) {
         std::printf("disposed_in_callback=%d\ndispose_call_ms=%.2f\ndispose_restarted=%d\ncallbacks_after_dispose=%llu\n",

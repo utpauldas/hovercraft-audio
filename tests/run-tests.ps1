@@ -95,7 +95,7 @@ function Stop-Router {
 # A test host's main results on one line, for the failure details.
 function Brief($r) {
     ('restarts', 'reset_asked', 'first_clock_source', 'clock_source', 'callbacks', 'expected_callbacks', 'max_gap_ms',
-     'recv_locked', 'recv_errors', 'recv_bad', 'delay_min', 'delay_max', 'error', 'init_error' |
+     'silent_at_end_ms', 'recv_locked', 'recv_errors', 'recv_bad', 'delay_min', 'delay_max', 'error', 'init_error' |
         Where-Object { $r.ContainsKey($_) } | ForEach-Object { "$_=$($r[$_])" }) -join ' '
 }
 # Ran about every cycle it should have (share: how far off it may be).
@@ -105,6 +105,33 @@ function Test-Near($r, [double]$share) {
 }
 # Played, and was never silent for more than 3 s (a restart included).
 function Test-Gap($r) { $null -ne $r.max_gap_ms -and [double]$r.callbacks -gt 0 -and [double]$r.max_gap_ms -le 3000 }
+
+# A busy machine is not a fault (2026-12-22, GitHub's shared runner, Build #7 on
+# the v1.2.0 tag: one late wake made 'round trip sample-exact' fail with
+# errors=129, while the same commit passed on main in the same minute). A try
+# that is not sample-exact runs again, up to 3 tries, only when the machine fell
+# behind during it: the router counted a late cycle (its glitches went up) or the
+# app's callbacks stopped for more than 20 ms. Not exact with nothing late seen
+# fails at once, and so does never exact in 3 tries: those are real faults.
+# $run returns the receiving test host's result; $locked: the channels it must lock on.
+function Get-Glitches { $s = Ctl 'status'; if ($s -match ' glitches=(\d+)') { [int64]$matches[1] } else { [int64]0 } }
+function Test-Exact([scriptblock]$run, [string]$locked = '1', [scriptblock]$glitches = { Get-Glitches }) {
+    $notes = @()
+    for ($try = 1; $try -le 3; $try++) {
+        $g0 = & $glitches
+        $r = & $run
+        $g1 = & $glitches
+        if ($r.recv_errors -eq '0' -and $r.recv_locked -eq $locked) {
+            if ($try -gt 1) { Write-Host "  note  exact on try $try ($($notes -join '; '))" }
+            return [pscustomobject]@{ R = $r; Ok = $true; Tries = $try; Note = '' }
+        }
+        $gap = if ($r.max_gap_ms) { [double]$r.max_gap_ms } else { 0 }
+        $behind = ($g1 - $g0) -gt 0 -or $gap -gt 20
+        $notes += "try $($try): errors=$($r.recv_errors) locked=$($r.recv_locked) glitches+$($g1 - $g0) gap=$gap ms"
+        if (-not $behind) { break }
+    }
+    [pscustomobject]@{ R = $r; Ok = $false; Tries = $try; Note = $notes -join '; ' }
+}
 
 # One part of a section: a failure inside it (say, a router that does not
 # start) is counted and the next part still runs. Every part ends with no
@@ -131,6 +158,21 @@ try {
     if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         '  note: run as administrator. Part 12 (Update) needs an ordinary user: an elevated router refuses to update from this folder.'
     }
+    "0. A busy machine is not a fault, a real one is (Test-Exact)"
+    $script:k = 0
+    $plan = @(@{ recv_errors = '129'; recv_locked = '1'; max_gap_ms = '35' }, @{ recv_errors = '0'; recv_locked = '1'; max_gap_ms = '3' })
+    $x = Test-Exact { $script:k++; $plan[$script:k - 1] } '1' { 0 }
+    Check '0) wrong while the app was held up, then exact: passes on try 2' ($x.Ok -and $script:k -eq 2) "tries=$($script:k) $($x.Note)"
+    $script:k = 0
+    $x = Test-Exact { $script:k++; @{ recv_errors = '5'; recv_locked = '1'; max_gap_ms = '3' } } '1' { 0 }
+    Check '0) wrong with nothing late: fails at once, one try' (-not $x.Ok -and $script:k -eq 1) "tries=$($script:k)"
+    $script:k = 0; $script:g = 0
+    $x = Test-Exact { $script:k++; $script:g++; @{ recv_errors = '7'; recv_locked = '1'; max_gap_ms = '3' } } '1' { $script:g }
+    Check '0) wrong every time, the router late every time: fails after 3 tries' (-not $x.Ok -and $script:k -eq 3) "tries=$($script:k)"
+    $script:k = 0
+    $x = Test-Exact { $script:k++; @{ recv_errors = '0'; recv_locked = '31'; max_gap_ms = '3' } } '32' { 0 }
+    Check '0) a channel not locked counts as not exact' (-not $x.Ok -and $script:k -eq 1) "tries=$($script:k)"
+
     Set-DeviceFile
     Start-Router @()
 
@@ -157,12 +199,16 @@ try {
 
     "2. One channel from app A to app B, sample-exact"
     Set-Routes 'TestA/out/1 -> TestB/in/1'
-    $a = Start-TestHost @('--name', 'TestA', '--send', '1', '--seconds', '6')
-    Start-Sleep -Milliseconds 700
-    $b = Start-TestHost @('--name', 'TestB', '--recv', '1', '--seconds', '4')
-    $rb = Result $b; $ra = Result $a
+    $x = Test-Exact {
+        $a = Start-TestHost @('--name', 'TestA', '--send', '1', '--seconds', '6')
+        Start-Sleep -Milliseconds 700
+        $b = Start-TestHost @('--name', 'TestB', '--recv', '1', '--seconds', '4')
+        $rb = Result $b; $script:ra = Result $a
+        $rb
+    }
+    $rb = $x.R; $ra = $script:ra
     Check 'B locked on A''s signal' ($rb.recv_locked -eq '1')
-    Check 'no sample lost or changed' ($rb.recv_errors -eq '0') "errors=$($rb.recv_errors)"
+    Check 'no sample lost or changed' $x.Ok "errors=$($rb.recv_errors) $($x.Note)"
     Check 'delay is exactly one buffer (128)' ($rb.delay_min -eq '128' -and $rb.delay_max -eq '128') "$($rb.delay_min)-$($rb.delay_max)"
     $exp = [double]$rb.expected_callbacks
     Check 'B ran every cycle' ([math]::Abs([double]$rb.callbacks - $exp) -le $exp * 0.02) "$($rb.callbacks) of $exp"
@@ -170,12 +216,16 @@ try {
 
     "3. All 32 channels"
     Set-Routes 'TestA/out/1-32 -> TestB/in/1-32'
-    $a = Start-TestHost @('--name', 'TestA', '--send', '1-32', '--seconds', '6')
-    Start-Sleep -Milliseconds 700
-    $b = Start-TestHost @('--name', 'TestB', '--recv', '1-32', '--seconds', '4')
-    $rb = Result $b; $null = Result $a
+    $x = Test-Exact {
+        $a = Start-TestHost @('--name', 'TestA', '--send', '1-32', '--seconds', '6')
+        Start-Sleep -Milliseconds 700
+        $b = Start-TestHost @('--name', 'TestB', '--recv', '1-32', '--seconds', '4')
+        $r = Result $b; $null = Result $a
+        $r
+    } '32'
+    $rb = $x.R
     Check '32 of 32 channels arrive' ($rb.recv_locked -eq '32') "locked=$($rb.recv_locked)"
-    Check 'no sample lost on any channel' ($rb.recv_errors -eq '0') "errors=$($rb.recv_errors)"
+    Check 'no sample lost on any channel' $x.Ok "errors=$($rb.recv_errors) $($x.Note)"
 
     "4. A slow app does not hurt the others"
     Set-Routes 'TestA/out/1-2 -> TestB/in/1-2'
@@ -213,19 +263,24 @@ try {
 
     "7. A host without time info (uses getSamplePosition)"
     Set-Routes 'TestA/out/1 -> TestB/in/1'
-    $a = Start-TestHost @('--name', 'TestA', '--send', '1', '--no-timeinfo', '--seconds', '6')
-    Start-Sleep -Milliseconds 700
-    $b = Start-TestHost @('--name', 'TestB', '--recv', '1', '--seconds', '4')
-    $rb = Result $b; $null = Result $a
-    Check 'sample-exact' ($rb.recv_errors -eq '0' -and $rb.recv_locked -eq '1') "errors=$($rb.recv_errors)"
+    $x = Test-Exact {
+        $a = Start-TestHost @('--name', 'TestA', '--send', '1', '--no-timeinfo', '--seconds', '6')
+        Start-Sleep -Milliseconds 700
+        $b = Start-TestHost @('--name', 'TestB', '--recv', '1', '--seconds', '4')
+        $r = Result $b; $null = Result $a
+        $r
+    }
+    $rb = $x.R
+    Check 'sample-exact' $x.Ok "errors=$($rb.recv_errors) $($x.Note)"
     Check 'delay one buffer' ($rb.delay_min -eq '128')  "$($rb.delay_min)"
 
     "8. Through the device and back (loopback test clock)"
     Stop-Router
     Start-Router @('--loopback')
     Set-Routes "TestA/out/1 -> dev/out/1`ndev/in/1 -> TestA/in/1"
-    $r = Result (Start-TestHost @('--name', 'TestA', '--send', '1', '--recv', '1', '--seconds', '3'))
-    Check 'round trip sample-exact' ($r.recv_errors -eq '0' -and $r.recv_locked -eq '1') "errors=$($r.recv_errors)"
+    $x = Test-Exact { Result (Start-TestHost @('--name', 'TestA', '--send', '1', '--recv', '1', '--seconds', '3')) }
+    $r = $x.R
+    Check 'round trip sample-exact' $x.Ok "errors=$($r.recv_errors) $($x.Note)"
     Check 'round trip one buffer' ($r.delay_min -eq '128') "$($r.delay_min)"
 
     "9. Buffer size change asks the app to restart"
@@ -241,6 +296,13 @@ try {
     Start-Sleep -Milliseconds 500
     $r = Result (Start-TestHost @('--name', 'TestInfo', '--info', '--seconds', '0'))
     Check 'new buffer size seen' ($r.buffer_pref -eq '256') "$($r.buffer_pref)"
+    # What was chosen leaves a line in the Log, and so does an app that leaves (audit
+    # of 1.2.0, DOC-4 / DOC-5: a new buffer restarted every app and nothing said who
+    # had asked for it; an app's arrival was told, its leaving never).
+    $lg = Ctl 'log 0'
+    $said = (@($lg -split "`n" | Where-Object { $_ -match 'settings chosen|the driver' }) -join ' | ')
+    Check 'the Log says the buffer was chosen ("settings chosen in the window or by a command")' ($lg -match 'settings chosen in the window or by a command: [^\r\n]*buffer 256 frames') $said
+    Check 'the Log says the app that ended closed the driver' ($lg -match 'slot \d+: TestB \(pid \d+\) closed the driver') $said
 
     # The Settings tab (owner, 2026-12-13): the router says what is chosen, and
     # refuses a rate or buffer that cannot be, changing nothing then.
@@ -364,6 +426,32 @@ try {
                     Check '...but only once: cut off again, it stops and says to press Update' (-not (Test-Path $ran) -and $tries -eq 2 -and $u -match 'job=error' -and $u -match 'press Update to try again') "tries=$tries / $u"
                 }
             }
+
+            # The setup an earlier look named is gone from the server by the time Update is
+            # pressed (a newer version came out since; the server answers 404). Every press
+            # used that same answer again, "press Update to try again", until the next
+            # weekly look (audit of 1.2.0, UPD-2). Now the server is asked once more and
+            # what it names now is downloaded and started. Once only: gone again, it stops.
+            function Wait-Look {  # a look, and its answer taken in (its time, "last=", is a new one)
+                $was = if ((Ctl 'update') -match ' last=(\d+)') { $matches[1] } else { '' }
+                Ctl 'update check' | Out-Null
+                Wait-Update { param($x) $x -match ' last=(\d+)' -and $matches[1] -ne $was -and $x -match 'checking=0' }
+            }
+            Remove-Item (Join-Path $State 'updates\HovercraftAudio-Setup-9.0.0.exe'), $ran -Force -ErrorAction SilentlyContinue
+            Set-Answer "$base/gone/setup.exe"
+            $u0 = Wait-Look
+            Set-Answer "$base/redirect/setup.exe"  # (the server's answer now; the router has not looked again)
+            Ctl 'update install' | Out-Null
+            $u = Wait-Update { param($x) $x -match 'job=(error|none)' }
+            $asked = @((Ctl 'log 0') -split "`n" | Where-Object { $_ -match 'could not be had \(the download server answered 404\): asking the server again' }).Count
+            Check 'a setup the server no longer has (404): the server is asked again, and the setup it names now is started' ($u0 -match 'install=1' -and (Test-Path $ran) -and ((Get-Content $ran) -contains '/update') -and $asked -eq 1) "asked again: $asked / $u"
+            Remove-Item (Join-Path $State 'updates\HovercraftAudio-Setup-9.0.0.exe'), $ran -Force -ErrorAction SilentlyContinue
+            Set-Answer "$base/gone/setup.exe"
+            $null = Wait-Look
+            Ctl 'update install' | Out-Null
+            $u = Wait-Update { param($x) $x -match 'job=(error|none)' }
+            $asked = @((Ctl 'log 0') -split "`n" | Where-Object { $_ -match 'could not be had \(the download server answered 404\): asking the server again' }).Count - $asked
+            Check '...asked once only: gone again, it stops and says the server does not have it' ($asked -eq 1 -and -not (Test-Path $ran) -and $u -match 'job=error' -and $u -match 'does not have the setup it names \(the download server answered 404\)') "asked again: $asked / $u"
 
             # A download that hangs: Off is refused while it runs, and quitting ends it at once
             # (review, 2026-12-10: Off hid it while it went on; quitting waited up to 30 s).
@@ -507,6 +595,16 @@ try {
         Check 'c) ...the app restarted' ($r.first_clock_source -eq 'Hovercraft Audio cables' -and [int]$r.restarts -ge 1) (Brief $r)
         Check 'c) ...and plays straight to the device again' ($r.clock_source -like 'Direct:*') (Brief $r)
         Check 'c) ...silent for 3 s at most' (Test-Gap $r) (Brief $r)
+        # Why it stopped is among the run's last lines in router.log, and "stopped" is
+        # its last (audit of 1.2.0, RTR-7 / DOC-5: a Quit and the window turning it off
+        # ended a run alike, and Windows shutting down left no line, like a crash).
+        $run = @(Get-Content -LiteralPath (Join-Path $State 'router.log') | Where-Object { $_ })
+        $why = -1
+        for ($i = 0; $i -lt $run.Count; $i++) {
+            if ($run[$i] -match ' ---- Hovercraft Audio ') { $why = -1 }  # (a new run begins)
+            elseif ($run[$i] -match ' stopping: it was turned off by the window, the setup or a command$') { $why = $i }
+        }
+        Check 'c) ...router.log says why it stopped (turned off by a command), then "stopped"' ($why -ge 0 -and $why -lt $run.Count - 1 -and $run[-1] -match '^\S+ \S+ stopped$') ((@($run | Select-Object -Last 4)) -join ' | ')
     }
 
     Step 'd)' {
@@ -548,6 +646,13 @@ try {
         Check 'f) a router started while an app holds the device waits for it ("waiting for" in router.log)' ($text -match 'waiting for') $tail
         Check 'f) ...then plays on the device in device.txt (the test clock), no error' ($st -match 'streaming=1' -and $st -match 'name="Test clock' -and $st -match 'error=""') $st
         Check 'f) ...and the app now plays through the router' ($r.first_clock_source -like 'Direct:*' -and [int]$r.restarts -ge 1 -and $r.clock_source -eq 'Hovercraft Audio cables') (Brief $r)
+        # The file carries the date on every line, and a run begins with the version and
+        # the day (audit of 1.2.0, DOC-3: time only, so nobody could tell which day or
+        # which version had written a log). What the window and "log" show keeps the time only.
+        $lines = @($text -split "`r?`n" | Where-Object { $_ })
+        $undated = @($lines | Where-Object { $_ -notmatch '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} ' })
+        Check 'f) every line of router.log begins with the date and the time' ($lines.Count -gt 0 -and $undated.Count -eq 0) "$($lines.Count) lines; without: $((@($undated | Select-Object -First 3)) -join ' | ')"
+        Check 'f) ...and the run''s first line says the version and the day' ($lines.Count -gt 0 -and $lines[0] -match '^\S+ \S+ ---- Hovercraft Audio \(dev\) \d+\.\d+\.\d+ starting on \d{4}-\d\d-\d\d \(pid \d+') "$(if ($lines.Count) { $lines[0] })"
     }
 
     Step 'g)' {
@@ -769,6 +874,78 @@ try {
         Check 'k4) ...it never restarted and played on (silent 3.5 s at most, the router away 5 s)' ($r.restarts -eq '0' -and [double]$r.callbacks -gt 0 -and $null -ne $r.max_gap_ms -and [double]$r.max_gap_ms -le 3500) (Brief $r)
     }
 
+    Step 'k5)' {
+        # ...and when the router goes to another buffer and comes back to the app's own
+        # while that app is on it (audit of 1.2.0, DRV-1; the owner's stream, 2026-12-22:
+        # Windows sound stood in for the interface for a minute, and butt stayed silent
+        # for good, although the router ran at butt's own rate and buffer again).
+        # As there, the driver cannot put the app straight onto the device meanwhile:
+        # device.txt names an interface, which the router has. (The router here plays
+        # on the test clock it was started with, and reads device.txt no more; it
+        # writes it at each "config", so it is written again after each.)
+        Stop-Router
+        Set-DeviceFile
+        $dlog = Join-Path $State 'driver.log'
+        $skip = if (Test-Path -LiteralPath $dlog) { @(Get-Content -LiteralPath $dlog).Count } else { 0 }
+        $held = "kind=asio`nname=Test interface`n"
+        # The driver's lines since this part began that match $Pattern: as soon as there
+        # are $Count of them, or after $Seconds at the latest (0, 0: as they are now).
+        function Get-Lines([string]$Pattern, [int]$Count = 0, [int]$Seconds = 0) {
+            for ($i = 0; ; $i++) {
+                $all = if (Test-Path -LiteralPath $dlog) { @(Get-Content -LiteralPath $dlog | Select-Object -Skip $skip) } else { @() }
+                $hit = @($all | Where-Object { $_ -match $Pattern })
+                if ($hit.Count -ge $Count -or $i -ge $Seconds * 10) { return $hit }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        $askLine = 'TestDeafBack: asking the app to restart its audio: Hovercraft Audio''s rate or buffer changed'
+        $backLine = 'TestDeafBack: Hovercraft Audio runs at this app''s rate and buffer again \(48000 Hz, 128 frames\): it plays on'
+        Start-Router @()
+        Set-Routes 'TestDeafBack/out/1 -> TestB/in/1'
+        $h = Start-TestHost @('--name', 'TestDeafBack', '--send', '1', '--seconds', '17')
+        $on = $false
+        for ($i = 0; $i -lt 50 -and -not $on; $i++) {
+            $st = Ctl 'status'
+            $on = $st -match 'name="TestDeafBack"[^\r\n]*state=running'
+            if (-not $on) { Start-Sleep -Milliseconds 100 }
+        }
+        Start-Sleep -Milliseconds 500
+        # 128 -> 256: asked to restart, it does not. 2.5 s later the driver looks whether
+        # it can put the app onto the device itself, and cannot. Silent, as it must be.
+        $t0 = Get-Date
+        $cfg1 = Ctl 'config frames=256'
+        Set-DeviceFile $held
+        $refused = @(Get-Lines 'TestDeafBack: the app did not restart when asked; Hovercraft Audio has the interface' 1 8).Count -ge 1
+        # 256 -> 128, the app's own buffer again: it plays on, without a restart.
+        $cfg2 = Ctl 'config frames=128'
+        Set-DeviceFile $held
+        $away = ((Get-Date) - $t0).TotalMilliseconds
+        $back = @(Get-Lines $backLine 1 5).Count -ge 1
+        Start-Sleep -Milliseconds 500
+        $st2 = Ctl 'status'
+        $x = Test-Exact { Result (Start-TestHost @('--name', 'TestB', '--recv', '1', '--seconds', '2')) }
+        # Another real change asks it again (nothing left over from the first), and the
+        # way back lets it play on once more.
+        $cfg3 = Ctl 'config frames=256'
+        Set-DeviceFile $held
+        $null = Get-Lines $askLine 2 5
+        $cfg4 = Ctl 'config frames=128'
+        Set-DeviceFile $held
+        $null = Get-Lines $backLine 2 5
+        $r = Result $h
+        Stop-Router
+        $asks = @(Get-Lines $askLine).Count
+        $backs = @(Get-Lines $backLine).Count
+        $new = (Get-Lines 'TestDeafBack') -join ' | '
+        Check 'k5) an app that joined the router and ignores restart requests is on it' $on $st
+        Check 'k5) ...the router goes to another buffer: the app does not restart, and the driver cannot put it onto the device (Hovercraft Audio has the interface)' ($cfg1 -match '^ok' -and $refused) "$cfg1 $new"
+        Check 'k5) ...the router is back at the app''s buffer: the driver lets it play on, in its place' ($cfg2 -match '^ok' -and $back -and $st2 -match 'name="TestDeafBack"[^\r\n]*state=running') "$cfg2 $st2 | $new"
+        Check 'k5) ...and its sound arrives again, sample-exact, one buffer' ($x.Ok -and $x.R.delay_min -eq '128' -and $x.R.delay_max -eq '128') "$(Brief $x.R) $($x.Note)"
+        Check 'k5) ...a later change asks it to restart again: once for each real change, never for the way back' ($cfg3 -match '^ok' -and $asks -eq 2) "asked $asks times | $new"
+        Check 'k5) ...and back again, it plays on again' ($cfg4 -match '^ok' -and $backs -eq 2) "played on $backs times | $new"
+        Check 'k5) ...it never restarted, was silent only while the buffer was not its own, and plays at the end' ($r.restarts -eq '0' -and $r.reset_asked -eq '1' -and $r.clock_source -eq 'Hovercraft Audio cables' -and $null -ne $r.max_gap_ms -and [double]$r.max_gap_ms -le $away + 1500 -and $null -ne $r.silent_at_end_ms -and [double]$r.silent_at_end_ms -le 1000) ("the other buffer for {0:N0} ms; {1}" -f $away, (Brief $r))
+    }
+
     Step 'l)' {
         # An app that only looks, many times in a row (butt's settings: about 14 times in
         # 2 s): the device is opened for the first look only, the others answer from it.
@@ -786,6 +963,24 @@ try {
         $null = Result (Start-TestHost @('--name', 'TestLooks', '--looks', '1'))
         $again = @(Get-Content -LiteralPath $dlog | Select-Object -Skip $skip | Where-Object { $_ -match 'TestLooks: straight to' -and $_ -notmatch 'as looked at' }).Count
         Check 'l) ...another app (its own look) opens the device afresh' ($again -eq 1) "afresh=$again"
+    }
+
+    Step 'm)' {
+        # A createBuffers that refuses (the app asks for another buffer than the driver
+        # runs at) sends the app a restart request 300 ms later, from a thread of the
+        # driver's. It came whatever the app had done meanwhile: also after the app had
+        # let go of the driver, or of buffers made since, through callbacks it need not
+        # keep any longer (audit of 1.2.0, DRV-3). An app that only tidies up and waits
+        # (disposeBuffers with no buffers, as JUCE does) must still get it.
+        Start-Router @()
+        $rel = Result (Start-TestHost @('--name', 'TestRefused', '--after-refusal', 'release'))
+        $dis = Result (Start-TestHost @('--name', 'TestRefused', '--after-refusal', 'dispose'))
+        $tidy = Result (Start-TestHost @('--name', 'TestRefused', '--after-refusal', 'tidy'))
+        $all = "release: refusal_result=$($rel.refusal_result) late_reset=$($rel.late_reset); dispose: refusal_result=$($dis.refusal_result) second_result=$($dis.second_result) late_reset=$($dis.late_reset); tidy: refusal_result=$($tidy.refusal_result) late_reset=$($tidy.late_reset)"
+        Check 'm) buffers of another size than the driver''s are refused (ASE_InvalidMode)' ($rel.refusal_result -eq '-997' -and $dis.refusal_result -eq '-997' -and $tidy.refusal_result -eq '-997') $all
+        Check 'm) ...the app lets go of the driver at once: no restart request reaches it afterwards' ($rel.late_reset -eq '0') $all
+        Check 'm) ...it makes buffers after all and lets go of them: none either' ($dis.second_result -eq '0' -and $dis.late_reset -eq '0') $all
+        Check 'm) ...it only tidies up and waits: the request comes, as before' ($tidy.late_reset -eq '1') $all
     }
 
     "14. Fixes from the review"

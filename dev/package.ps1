@@ -2,7 +2,9 @@
 .SYNOPSIS
   Builds the release (its own names: "Hovercraft Audio", not "(dev)") in
   build-release\ and the one-file setup: dist\HovercraftAudio-Setup-<version>.exe.
-  Nothing is installed; run the setup to install.
+  Nothing is installed; run the setup to install. Before it builds, it checks
+  that THIRD-PARTY.md carries the notice of the mingw-w64 runtime as the
+  compiler in .tools\ has it (that runtime is linked into the programs).
 
   -CheckOnly <setup file>: builds nothing; only the checks every built setup
   gets (the names that must never be in it, and Windows Defender), on that file.
@@ -61,6 +63,20 @@ $cmake = Get-ChildItem $Tools -Directory -Filter 'cmake-*' | Select-Object -Firs
 if (-not $llvm -or -not $cmake) { throw 'Build tools missing: run dev\fetch.ps1 first.' }
 $env:PATH = "$($llvm.FullName)\bin;$($cmake.FullName)\bin;$Tools\ninja;$env:PATH"
 
+# THIRD-PARTY.md travels in the setup and carries the notice of the mingw-w64
+# runtime, which is linked into every program (audit of 1.2.0, BLD-11). It has
+# to be the notice of this very compiler: a newer llvm-mingw may come with
+# another text. Compared line for line, ends of lines aside.
+$notice = Join-Path $llvm.FullName 'x86_64-w64-mingw32\share\mingw32\COPYING.MinGW-w64-runtime.txt'
+if (Test-Path -LiteralPath $notice) {
+    function Get-Lines([string]$file) { (([IO.File]::ReadAllText($file) -replace "`r", '') -split "`n" | ForEach-Object { $_.TrimEnd() }) -join "`n" }
+    if (-not (Get-Lines (Join-Path $Root 'THIRD-PARTY.md')).Contains((Get-Lines $notice).Trim())) {
+        throw "THIRD-PARTY.md does not carry the mingw-w64 runtime's notice as this compiler has it: put the text of $notice there, word for word."
+    }
+} else {
+    Write-Warning "this compiler has no ${notice}: the runtime's notice in THIRD-PARTY.md was not checked"
+}
+
 $build = Join-Path $Root 'build-release'
 if ($Clean -and (Test-Path $build)) { Remove-Item $build -Recurse -Force }
 # This build's own router and window (when run from build-release for a test) hold their exes.
@@ -86,5 +102,8 @@ $dist = Join-Path $Root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $out = Join-Path $dist "HovercraftAudio-Setup-$version.exe"
 Copy-Item (Join-Path $build 'bin\hovercraft_audio_setup.exe') $out -Force
+# A stamp beside it (dev\release.ps1 writes one: the commit a setup was built
+# from, and that its tests passed) was of the file this one replaced.
+Remove-Item -LiteralPath "$out.stamp.txt" -Force -ErrorAction SilentlyContinue
 "setup: $out ($([math]::Round((Get-Item $out).Length / 1MB, 1)) MB)"
 Test-SetupFile $out

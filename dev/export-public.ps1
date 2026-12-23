@@ -5,7 +5,11 @@
   with it. Nothing is sent anywhere: pushing that folder is a separate step.
 
   Taken: every file git tracks in this folder, except the owner's own notes
-  (dev\announce-where-and-how.md). Then every file is searched for what must
+  (dev\announce-where-and-how.md). The files are copied as they lie in the
+  folder, so it stops first when one of them has a change that is not
+  committed (audit of 1.2.0, BLD-8: such a change would have gone public
+  without being in any commit here); a file that git does not know yet is
+  not taken, and is named. Then every file is searched for what must
   not be public: the words in .dev-state\never-public.txt (one per line, not in
   git: e-mail addresses, test computers' install ids, names of private
   projects...) and in .dev-state\never-in-setup.txt. One found: the folder is
@@ -17,6 +21,20 @@ param([Parameter(Mandatory)][string]$To)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $skip = @('dev/announce-where-and-how.md')
+
+# Only what git has goes public: the files are copied from the folder, so they
+# must be as the last commit has them. (git's own words stay on the screen:
+# Windows PowerShell would stop on a mere warning if its stderr were taken.)
+$notTaken = @($skip | ForEach-Object { ":(exclude)$_" })
+$pending = @(& git -C $Root status --porcelain --untracked-files=no -- . $notTaken)
+if ($LASTEXITCODE) { throw 'git status failed: cannot tell whether the source is committed. Nothing was exported.' }
+if ($pending.Count) {
+    throw "These files have changes that are not committed. Commit or undo them first; nothing was exported:`n$($pending -join "`n")"
+}
+$commit = "$(& git -C $Root rev-parse HEAD)".Trim()
+if ($LASTEXITCODE -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'git rev-parse HEAD failed: cannot tell which commit this is. Nothing was exported.' }
+$unknown = @(& git -C $Root ls-files --others --exclude-standard -- .)
+if ($unknown.Count) { Write-Warning "not in git, so NOT exported (git add them first if they belong to the source): $($unknown -join ', ')" }
 
 if (Test-Path $To) {
     if (Get-ChildItem -LiteralPath $To -Force | Where-Object { $_.Name -ne '.git' }) { throw "$To is not empty: give a new or empty folder." }
@@ -46,3 +64,4 @@ if ($found.Count) {
     throw "Private words in the source (nothing exported):`n$($found -join "`n")"
 }
 "exported $($files.Count) files to $To; none holds a word of the private lists ($($words.Count) words)"
+"they are the files of commit $commit here, with no change of their own"

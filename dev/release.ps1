@@ -6,10 +6,29 @@
 
 .DESCRIPTION
   Without -Test or -Publish (safe, changes nothing outside this folder):
+    0. refuses to start while the source that goes into the programs and the
+       setup has changes that are not committed (see "The stamp" below),
     1. sets the version in res\version.h,
     2. builds, runs the unit tests and the suite,
     3. makes dist\HovercraftAudio-Setup-<version>.exe and prints its size and
-       SHA-256 fingerprint, and the line the Update server gets.
+       SHA-256 fingerprint, and the line the Update server gets; writes the
+       setup's stamp beside it.
+
+  The stamp (audit of 1.2.0, BLD-1 and BLD-8: 1.2.0 was built from source
+  that was committed only afterwards, and nothing said that the tests had
+  passed for the file that went out). A build starts only when git has every
+  change of src\, res\, CMakeLists.txt, README.md, GUIDE.md, LICENSE,
+  THIRD-PARTY.md and RELEASE-NOTES.md (res\version.h and res\setup.manifest
+  aside: this script writes them, and commits them in step 7). Beside the
+  setup it then writes dist\HovercraftAudio-Setup-<version>.exe.stamp.txt:
+  the commit it was built from, when, the setup's SHA-256 and size, and
+  whether the unit tests and the suite passed or were skipped. -Test and
+  -Publish send only a setup whose stamp is there, is of that very file and
+  says that both passed; so -SkipTests cannot go with them, and a setup built
+  with -SkipTests, by dev\package.ps1 alone or by an older script cannot be
+  sent. -Test -NoBuild also refuses when what goes into the setup has changed
+  since the commit in the stamp (-Publish does not look at that: it sends the
+  very file that was tested).
 
   The setup files are kept on Cloudflare (the owner, 2026-12-10: updates from
   our own Update server, not GitHub), in the server's FILES store, and served
@@ -63,12 +82,18 @@ $versionH = Join-Path $Root 'res\version.h'
 $manifest = Join-Path $Root 'res\setup.manifest'
 $setupName = "HovercraftAudio-Setup-$Version.exe"
 $setup = Join-Path $Root "dist\$setupName"
+$stamp = "$setup.stamp.txt"   # (dev\package.ps1 knows this name too: it takes an old one away)
 $filesUrl = 'https://harmony-plus.samzpaul.workers.dev/files/'
 $fileKey = "hovercraft-audio/$setupName"
 $url = "$filesUrl$fileKey"
 
 if ($Test -and $Publish) { throw 'Either -Test (the test computers only) or -Publish (everyone), not both.' }
-if ($Version -notmatch '^\d{1,4}\.\d{1,4}\.\d{1,4}$') { throw "A version is three numbers, as 0.2.0 (not '$Version')." }
+# A setup that goes out is built with its tests run (audit of 1.2.0, BLD-1).
+if ($SkipTests -and ($Test -or $Publish)) { throw '-SkipTests cannot go with -Test or -Publish: a setup is sent only when the unit tests and the suite passed for it.' }
+# The second and the third number up to 99: res\version.h makes one number of
+# the three (a*10000 + b*100 + c, what ASIO apps are given), so 1.100.0 would
+# be the same as 2.0.0 (audit of 1.2.0, BLD-8).
+if ($Version -notmatch '^\d{1,4}\.\d{1,2}\.\d{1,2}$') { throw "A version is three numbers, as 0.2.0 (not '$Version'). The second and the third go up to 99." }
 $current = (Select-String -Path $versionH -Pattern 'AR_VERSION_TEXT "([^"]+)"').Matches[0].Groups[1].Value
 function Parts([string]$v) { $v.Split('.') | ForEach-Object { [int]$_ } }
 $a = Parts $Version; $b = Parts $current
@@ -79,6 +104,81 @@ if ($NoBuild -and -not (Test-Path $setup)) { throw "-NoBuild: there is no $setup
 # built now or before (package.ps1 alone only warns without the list, for
 # people building from the public source).
 if (-not (Test-Path (Join-Path $Root '.dev-state\never-in-setup.txt'))) { throw 'No .dev-state\never-in-setup.txt (names that must never be in the setup): not released.' }
+
+# What the programs and the setup are made of, as git is asked for it (audit of
+# 1.2.0, BLD-8: the source of 1.2.0 was committed 11 minutes after it was
+# built). res\version.h and res\setup.manifest are left out: step 1 writes
+# them and step 7 commits them. RELEASE-NOTES.md is not in the setup: a build
+# waits for it to be committed, but a change to it afterwards does not make
+# the setup another one.
+$versionFiles = @(':(exclude)res/version.h', ':(exclude)res/setup.manifest')
+$setupPaths = @('src', 'res', 'CMakeLists.txt', 'README.md', 'GUIDE.md', 'LICENSE', 'THIRD-PARTY.md') + $versionFiles
+$sourcePaths = @('RELEASE-NOTES.md') + $setupPaths
+# (git's own words stay on the screen: its stderr is not taken here, Windows
+# PowerShell would stop on a mere warning.)
+function Get-SourceChanges([string[]]$paths) {
+    # Changed, staged or new files there that git has no commit of.
+    $out = @(& git -C $Root status --porcelain -- $paths)
+    if ($LASTEXITCODE) { throw 'git status failed: cannot tell whether the source is committed.' }
+    return $out
+}
+function Get-Head {
+    $h = "$(& git -C $Root rev-parse HEAD)".Trim()
+    if ($LASTEXITCODE -or $h -notmatch '^[0-9a-f]{40}$') { throw 'git rev-parse HEAD failed: cannot tell which commit this is built from.' }
+    return $h
+}
+function Show-Files([string[]]$lines) {
+    $shown = @($lines | Select-Object -First 20)
+    if ($lines.Count -gt $shown.Count) { $shown += "  ... and $($lines.Count - $shown.Count) more" }
+    return $shown -join "`n"
+}
+function Read-Stamp {
+    $s = @{}
+    if (Test-Path -LiteralPath $stamp) {
+        foreach ($l in Get-Content -LiteralPath $stamp) {
+            $i = $l.IndexOf('=')
+            if ($i -gt 0) { $s[$l.Substring(0, $i).Trim()] = $l.Substring($i + 1).Trim() }
+        }
+    }
+    return $s
+}
+# Why the setup with this fingerprint may not be sent; '' when it may.
+function Test-Stamp([string]$fileSha) {
+    if (-not (Test-Path -LiteralPath $stamp)) { return "it has no stamp ($stamp): it was built by dev\package.ps1 alone, or before this script wrote stamps" }
+    $s = Read-Stamp
+    if ("$($s['sha256'])" -ne $fileSha) { return "its stamp is of another file (the stamp says $($s['sha256']), the file is $fileSha): the setup was built again without this script, or changed" }
+    if ("$($s['version'])" -ne $Version) { return "its stamp is of version '$($s['version'])', not $Version" }
+    if ("$($s['commit'])" -notmatch '^[0-9a-f]{40}$') { return 'its stamp names no commit' }
+    if ("$($s['unit-tests'])" -ne 'passed' -or "$($s['suite'])" -ne 'passed') {
+        return "its stamp does not say that the tests passed (unit tests: $($s['unit-tests']), suite: $($s['suite'])): it was built with -SkipTests"
+    }
+    return ''
+}
+$rebuild = "Build it again, with the tests: .\dev\release.ps1 -Version $Version"
+
+$builtFrom = ''
+if (-not $NoBuild) {
+    # 0. Built only from what git has.
+    $dirty = @(Get-SourceChanges $sourcePaths)
+    if ($dirty.Count) {
+        throw "The source has changes that are not committed: a setup is built only from what git has (res\version.h and res\setup.manifest aside, which this script writes). Commit or undo them, then run this again:`n$(Show-Files $dirty)"
+    }
+    $builtFrom = Get-Head
+} elseif ($Test -or $Publish) {
+    # Before anything is touched: the setup that is there has its stamp, and
+    # (-Test) is still what the source makes.
+    $why = Test-Stamp ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower())
+    if ($why) { throw "$setupName is not sent: $why. $rebuild" }
+    if ($Test) {
+        $from = (Read-Stamp)['commit']
+        $since = @(& git -C $Root diff --name-only $from HEAD -- $setupPaths)
+        if ($LASTEXITCODE) { throw "git cannot compare with commit $from, which $setupName was built from (its stamp): is that commit in this repository? $rebuild" }
+        $since += @(Get-SourceChanges $setupPaths)
+        if ($since.Count) {
+            throw "What goes into the setup has changed since $setupName was built (from commit $($from.Substring(0, 10))): it is not what the source makes now. $rebuild`n$(Show-Files $since)"
+        }
+    }
+}
 
 function Invoke-Server([string[]]$wranglerArgs) {
     Push-Location $Server
@@ -129,9 +229,18 @@ if (-not $NoBuild) {
         & (Join-Path $Root 'tests\run-tests.ps1')
         if ($LASTEXITCODE) { throw 'the suite failed' }
     }
-    # 3. The setup.
+    # 3. The setup. (An old stamp goes first: it is of the file this replaces.)
+    Remove-Item -LiteralPath $stamp -Force -ErrorAction SilentlyContinue
     & (Join-Path $Root 'dev\package.ps1')
     if (-not (Test-Path $setup)) { throw "no $setup" }
+    # Still the commit it started from, with nothing changed meanwhile? (A file
+    # saved, or a commit made, while it built and tested: the setup would not
+    # be what the commit in its stamp makes.)
+    $dirty = @(Get-SourceChanges $sourcePaths)
+    $headNow = Get-Head
+    if ($dirty.Count -or $headNow -ne $builtFrom) {
+        throw "The source changed while this was built and tested (it started from commit $($builtFrom.Substring(0, 10)), now $($headNow.Substring(0, 10))): $setupName got no stamp and cannot be sent. Run this again.`n$(Show-Files $dirty)"
+    }
 }
 # The checks, on the very file that is to go out, built now or before with
 # -NoBuild: the names that must never be in it and Windows Defender (1.0.0 bug
@@ -143,20 +252,39 @@ if (-not (Test-Path $setup)) { throw "no $setup" }
 $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 $size = (Get-Item $setup).Length
 "$sha  $setupName" | Set-Content "$setup.sha256" -Encoding ascii
+# Its stamp, when it was built here just now: what it was built from, and
+# whether its tests passed (they ran, or the script would have stopped).
+if (-not $NoBuild) {
+    $ran = if ($SkipTests) { 'skipped' } else { 'passed' }
+    @("setup=$setupName", "version=$Version", "sha256=$sha", "size=$size", "commit=$builtFrom",
+      "built=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))", "unit-tests=$ran", "suite=$ran") |
+        Set-Content -LiteralPath $stamp -Encoding ascii
+}
 $line = "    { version: `"$Version`", url: `"$url`", sha256: `"$sha`", size: $size },"
+$why = Test-Stamp $sha
+$st = Read-Stamp
 ""
 "setup:   $setup"
 "size:    $size bytes"
 "sha256:  $sha"
+if ($why) { "stamp:   NOT good for sending: $why" }
+else { "stamp:   built from commit $($st['commit']) at $($st['built']); unit tests $($st['unit-tests']), suite $($st['suite'])" }
 "server:  $line"
 
 if (-not ($Test -or $Publish)) {
     ""
+    if ($why) {
+        "Ready, but this setup cannot be sent with -Test or -Publish (see stamp above). Nothing was sent. $rebuild"
+        return
+    }
     "Ready. Nothing was sent. To try it on the test computers, or (only on the owner's word) to send it to every installed copy:"
     "  .\dev\release.ps1 -Version $Version -Test -NoBuild"
     "  .\dev\release.ps1 -Version $Version -Publish -NoBuild"
     return
 }
+# Sent only with a good stamp: this very file, built from a commit, its tests
+# passed (checked before anything was touched too, for -NoBuild).
+if ($why) { throw "$setupName is not sent: $why. $rebuild" }
 
 $list = if ($Test) { 'TEST_DOWNLOADS' } else { 'DOWNLOADS' }
 $vt = Join-Path $Server 'src\versions.ts'
@@ -282,4 +410,10 @@ if (-not $committed) { throw "Sent, but the commit failed: commit res\version.h,
 ""
 if ($Test) { "Sent to the test computers only: their Hovercraft Audio sees $Version at its next look (or at once: Update panel, Look now)." }
 else { "Sent: Hovercraft Audio $Version is offered to every installed copy at its next look." }
+if ($Publish) {
+    # A running copy keeps the server's last answer: one that still names the
+    # previous setup gets a 404 until its next weekly look if that file is gone
+    # (audit of 1.2.0, UPD-2; the owner, 2026-12-23).
+    "!! Keep the PREVIOUS setup in the FILES store until $((Get-Date).AddDays(8).ToString('yyyy-MM-dd')) (8 days); delete it only after that. Test builds may go at once."
+}
 "!! Push this commit now (git push origin HEAD:main): the live Update server lists $Version, main must too."

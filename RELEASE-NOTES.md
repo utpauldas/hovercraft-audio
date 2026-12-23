@@ -1,5 +1,59 @@
 # Hovercraft Audio - Release notes
 
+## 1.2.1
+
+- **A name of your own for a box:** double-click a box and type a name, for
+  example "Mixer" for Ableton Live or "Mic" for "Device in" (English letters,
+  numbers and signs). Only the window shows it: cables, presets and the Log
+  keep the real name. Right-click a box for "Rename...", "Use its real name"
+  and "Back to its own place" (that one was a double-click on the title
+  before).
+- **A streaming app plays again by itself:** an app that does not restart its
+  audio when asked (butt, for one) stayed silent for good after the device,
+  the sample rate or the buffer changed for a moment, even when everything was
+  back as before. Now it plays on as soon as the rate and the buffer are its
+  own again.
+- **Linked cables keep their own levels:** a link's level moved all the way
+  down (or up) and back made quiet cables much louder than they had been.
+  Each cable's own level is kept with the link now. Linking the cables of two
+  copies of one program no longer doubles their level.
+- **Installing over an install keeps your settings:** running the setup again
+  (the way to update from the download page) dropped the sample rate and the
+  buffer chosen in Settings.
+- **An older setup no longer puts an old version back unasked:** it says that a
+  newer version is installed, and goes back only when you choose that in its
+  window. With `/S` or `/update` it changes nothing (exit code 6).
+- **Safer updates of the files:** when a new program file cannot be written
+  (an antivirus holding it, say), the old one is put back, so the driver is
+  never left missing; and Windows' list of apps gets the new version number
+  only when every file is in place.
+- **Update finds its way again:** "press Update to try again" kept failing when
+  the setup it had been told of was no longer on the server; now it asks the
+  server again by itself, once.
+- **Recording through Windows sound lands in time:** the delay told to the
+  apps left out part of the way through Windows' own sound, so a microphone
+  recording sat 15 to 40 ms late in the app. The apps are told the whole delay
+  now (they show bigger latency numbers than before; the sound itself is as it
+  was). An audio interface's own driver is not changed by this.
+- **The window starts on every PC:** it closed at once where Windows is not on
+  drive C: (a font was looked for there). When the graphics cannot start it
+  says so, instead of closing without a word.
+- **Logs that can be read later:** every line of router.log and of the setup's
+  log has its date; the log says the version at the start, when Windows shuts
+  down, when an app closes the driver, and when you choose another device,
+  rate or buffer.
+- The icon by the clock is tried again when Windows was not ready for it at
+  sign-in; its menu is sharp on a scaled screen.
+- The silent test clock can no longer be chosen in the released program.
+- A setup run from a folder of your own that happens to be called "Updates"
+  no longer deletes itself.
+- The Update texts no longer promise a question from Windows where Windows
+  asks none (Hovercraft Audio run as administrator).
+- README: every command of `hovercraft_audio_ctl`, the setup's exit codes, the
+  build steps for any PC. THIRD-PARTY.md has the notice of the mingw-w64
+  runtime that is inside the programs. SECURITY.md says how to report a
+  security problem privately.
+
 ## 1.2.0
 
 - **A new look:** the window looks like our website now, dark or light (the

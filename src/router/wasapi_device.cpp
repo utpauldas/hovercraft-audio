@@ -824,8 +824,12 @@ public:
     // As opened, even after the microphone went away (its channels are silent then).
     uint32_t InChannels() const override { return inChannels_; }
     uint32_t OutChannels() const override { return out_.channels; }
-    uint32_t InLatency() const override { return inChannels_ ? in_.latency : 0; }
-    uint32_t OutLatency() const override { return out_.latency; }
+    // What apps are told, on top of one buffer: not Windows' own figure alone (0
+    // on every device looked at), but also what is queued here: the drift
+    // buffer's level for the microphone, and the period queued ahead of the
+    // output in shared mode (audit of 1.2.0, DEV-1; drift_buffer.h).
+    uint32_t InLatency() const override { return inChannels_ ? DriftInLatency(frames_, in_.frames, in_.latency) : 0; }
+    uint32_t OutLatency() const override { return out_.shared ? SharedOutLatency(frames_, out_.latency) : out_.latency; }
     std::wstring Name() const override { return out_.name; }
     std::string Describe() const override {
         std::string s = std::string("WASAPI ") +

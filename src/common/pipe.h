@@ -18,9 +18,12 @@ namespace ar {
 // ran at 3 frames a second while the router was off, review 2026-12-12).
 // oldName: also the old name every session shared (a router of 0.3.0 or
 // older). The setup never asks there: any program can hold that name and
-// answer with a pid of its choosing (1.0.0 bug round, 2026-12-13).
+// answer with a pid of its choosing (1.0.0 bug round, 2026-12-13). Nor do
+// the window and hovercraft_audio_ctl any more, unless asked to: they asked
+// there whenever no router of this session answered, and no router since 1.0.0
+// has served that name (audit of 1.2.0, RTR-2 / GUI-5).
 inline bool PipeCall(const std::string& request, std::string& reply, DWORD timeoutMs = 1000, bool quick = false,
-                     bool oldName = true) {
+                     bool oldName = false) {
     thread_local std::vector<char> buf(1 << 20);  // (not made again for every call)
     const std::wstring names[2] = {PipeName(), kOldPipeName};
     const int count = oldName ? 2 : 1;

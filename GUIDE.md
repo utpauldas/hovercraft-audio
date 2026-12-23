@@ -102,16 +102,29 @@ right. "Device in" and "Device out" are the sound device itself.
 - "Device in" starts half way down the left side of the window and "Device
   out" half way down the right side; the apps come one after another between
   them, in as many rows as the window needs, and no box lands on another. Any
-  box you drag (the device boxes too) stays where you put it; double-click its
-  title to put it back. Cables run under the boxes. The window opens at a zoom
-  where the boxes are easy to read.
+  box you drag (the device boxes too) stays where you put it; to put it back,
+  right-click it and pick "Back to its own place". Cables run under the boxes.
+  The window opens at a zoom where the boxes are easy to read.
 - Undo and Redo are at the top. Drag the empty space to move the whole view
-  (the cursor is a hand there), or middle-drag; the mouse wheel zooms. "Fit to window" makes every box fit in the window, as
-  big as it can; "Center" keeps the size and puts the boxes you moved in the
-  middle.
+  (the cursor is a hand there), or middle-drag; the mouse wheel zooms. "Fit to
+  window" makes every box fit in the window, as big as it can; "Center" keeps
+  the size and puts the boxes you moved in the middle.
 - The round button at the top right switches between the dark and the light
   look. Until it is pressed, the window follows Windows' own dark or light
   setting.
+
+A name of your own for a box:
+
+- Double-click a box and type a name, for example "Mixer" for Ableton Live or
+  "Mic" for "Device in" (English letters, numbers and signs, up to 40).
+  Enter, or a click anywhere else, keeps it; Esc leaves the name as it was. An
+  empty name brings the real name back.
+- The name changes only what the window shows. Cables and presets work as
+  before: inside, every app and device keeps its real name, and the Log uses
+  it. The name stays with the box when the app is closed and opened again; it
+  is not part of a preset.
+- Right-click a box for "Rename...", "Use its real name" and "Back to its own
+  place". Point at a renamed box to see its real name.
 
 Linking cables (one level for several, for example an app's left and right):
 
@@ -169,8 +182,10 @@ menu). Muting it there does not help: that silences the copy too.
 
 The window's "Settings" tab holds the sample rate, the buffer, the microphone
 and Start with Windows. Change them, then press "Save": they are kept until you
-change them there again. A new rate or buffer restarts the sound for a moment
-(apps on Hovercraft Audio restart their audio by themselves).
+change them there again. A new rate or buffer restarts the sound for a moment:
+Hovercraft Audio asks the apps on it to restart their audio, and most do it by
+themselves. An app that does not (some streaming apps) goes silent: see
+section 8.
 
 - Device: at the top of the window. "Windows sound" or any ASIO driver on the
   PC. If an interface is unplugged, Hovercraft Audio plays on Windows sound
@@ -197,6 +212,11 @@ server once a week whether a newer version is out. The "Update" button then
 blinks; "Update now" downloads it, checks it, and installs it (Windows asks
 "Yes" once), keeping every cable, preset and setting.
 
+Windows does not ask when Hovercraft Audio itself runs as administrator: it
+was started with "Run as administrator", or Windows' User Account Control is
+turned off. Then the update installs right after "Update now", with no
+question from Windows.
+
 A look sends only a random number made for this install, the program's name,
 its version and "windows". Nothing else, no name, no address is kept. Turn it
 off in the Update panel or the icon's menu.
@@ -216,6 +236,13 @@ Which version you have: beside the name at the top of the window.
   Hovercraft Audio plays at 48000 Hz, say): the window says so in orange under
   its top line. Set the app to the rate the window shows, or choose the app's
   rate in the Settings tab (then every app plays at it).
+- An app went silent after the device, the sample rate or the buffer changed
+  (some streaming apps): it did not restart its audio when Hovercraft Audio
+  asked. It stays silent while Hovercraft Audio's sample rate or buffer is not
+  the app's own. From version 1.2.1 it plays again by itself as soon as the
+  rate and the buffer are the app's own again (the interface is back, or the
+  Settings tab is set back). Otherwise stop and start the app's stream, or
+  start the app again.
 - No microphone in the apps: turn the Microphone on in the Settings tab,
   and allow desktop apps to use the microphone in Windows' Privacy settings.
 - A program is missing or the setup says it could not write a file: an
@@ -253,7 +280,9 @@ https://github.com/utpauldas/hovercraft-audio
 
 Made by Samz Paul. Its window is drawn with Dear ImGui (MIT licence,
 (c) Omar Cornut); the driver uses the Steinberg ASIO SDK under its GPLv3
-option. The window's About box has the full notices.
+option. The window's About box has their notices. THIRD-PARTY.md, in the
+program's folder (C:\Program Files\Hovercraft Audio), has every notice, also
+the one of the compiler's runtime that is inside the programs (mingw-w64).
 
 ASIO is a registered trademark of Steinberg Media Technologies GmbH. Ableton
 Live, VirtualDJ, FL Studio, REAPER, OBS Studio, Focusrite and the other names

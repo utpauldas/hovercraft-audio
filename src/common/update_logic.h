@@ -423,8 +423,13 @@ inline bool ParseAnswer(const std::string& text, bool allowLocalHttp, Answer& a)
     const Json* d = root.Get("download");
     if (d && d->kind == Json::Object) {
         const Json *ver = d->Get("version"), *url = d->Get("url"), *sha = d->Get("sha256"), *size = d->Get("size");
+        // The size is held to what a setup can be while still a double, before
+        // it becomes a whole number: 1e30 or 1e400 (infinity) turned into one
+        // is not defined in C++ (audit of 1.2.0, UPD-13). Not-a-number fails
+        // both comparisons.
         if (ver && url && sha && size && ver->kind == Json::String && url->kind == Json::String && sha->kind == Json::String &&
-            size->kind == Json::Number && size->n == static_cast<double>(static_cast<int64_t>(size->n))) {
+            size->kind == Json::Number && size->n >= 1.0 && size->n <= static_cast<double>(kMostSetupBytes) &&
+            size->n == static_cast<double>(static_cast<int64_t>(size->n))) {
             Download dl{ver->s, url->s, sha->s, static_cast<int64_t>(size->n)};
             bool listed = false;
             for (const std::string& v : a.versions) listed = listed || v == dl.version;
@@ -585,6 +590,25 @@ inline bool RetryDownload(const std::string& err) {
     return err.rfind(s, 0) == 0 && err.size() == s.size() + 2;
 }
 
+// Update is pressed with the answer of an earlier look, up to a week old. When
+// the server no longer has the setup that answer named (a newer version came
+// out since: it answers 404 or 410), or the file that came is not the one
+// named (its size or fingerprint), the answer is stale: it is dropped, the
+// server is asked once more, and the download is tried once with what it says
+// now. Before, every press of Update used the same dead answer again and said
+// "press Update to try again", until the next weekly look or a restart (audit
+// of 1.2.0, UPD-2).
+inline bool SetupGone(const std::string& err) {
+    return err == "the download server answered 404" || err == "the download server answered 410";
+}
+
+//   tries: fresh looks made for this press of Update so far (once only, never a loop);
+//   wrongFile: the download came whole but is not the setup named;
+//   err: why the download did not finish (DownloadTo's words).
+inline bool LookAgainOnce(int tries, bool wrongFile, const std::string& err) {
+    return tries == 0 && (wrongFile || SetupGone(err) || err == "the file is bigger than it should be");
+}
+
 // The newest version out, and how many are newer than this one.
 inline std::pair<std::string, int> Ahead(const std::string& version, const std::vector<std::string>& versions) {
     std::string latest;
@@ -623,6 +647,8 @@ inline std::string SetupFailedText(unsigned long code, bool elevated) {
     if (code == 4) return "another Hovercraft Audio setup was running, so this one did not start. Nothing was changed: "
                           "close the other setup, then press Update to try again.";
     if (code == 5) return "this version needs Windows 10 version 1803 or newer. Nothing was changed.";
+    // (The setup's own code from 1.2.1 on: it does not put an older version over a newer one.)
+    if (code == 6) return "a newer version is installed already, so this one was not installed. Nothing was changed.";
     return std::string("the setup did not finish (") + (elevated ? "" : "Windows' \"Yes\" was not given, or ") +
            "see HovercraftAudioSetup.log in the TEMP folder). Press Update to try again.";
 }
