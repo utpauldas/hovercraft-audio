@@ -164,6 +164,8 @@ inline void DropOldDownloads(const std::wstring& stateDir) {
 
 // device.txt, one "key=value" per line:
 //   kind=asio|wasapi   name=<ASIO driver, as under HKLM\SOFTWARE\ASIO>   capture=0|1
+//   rate=, frames=     chosen in the window's Settings (0: the device's own)
+//   exclusive=1        kind=wasapi: the device for Hovercraft Audio alone (WasapiAlone)
 // Dev builds also take kind=null (the silent test clock) with rate=, frames=,
 // loopback=1 and exclusive=1 (only one program at a time, like a single-client
 // ASIO driver), for the tests.
@@ -186,6 +188,15 @@ inline bool DirectMicrophone(const DeviceChoice& c, bool standIn) {
     (void)standIn;  // the same either way
     return c.capture == 1;
 }
+
+// device.txt asks for Windows sound for Hovercraft Audio alone (exclusive=1
+// beside kind=wasapi; 1.2.2: a buffer smaller than Windows shares, chosen in
+// the window's Settings). The router then tries that first, and plays shared
+// when Windows does not give the device. Never with an interface (kind=asio),
+// and never for the driver playing straight to the device while no router
+// runs: that one always shares it. (On the silent test clock, kind=null, the
+// same key means "one program at a time".)
+inline bool WasapiAlone(const DeviceChoice& c) { return c.found && c.kind == "wasapi" && c.exclusive; }
 
 // Whether a build can run on that kind of device: Windows sound and ASIO
 // always, the silent test clock ("null") in dev builds only. device.txt was

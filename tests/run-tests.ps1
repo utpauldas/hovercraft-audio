@@ -180,6 +180,9 @@ try {
     $r = Result (Start-TestHost @('--name', 'TestInfo', '--info', '--seconds', '0'))
     $old = @(& (Join-Path $Root 'dev\check-icon.ps1') -Programs $RouterExe, (Join-Path $Bin 'hovercraft_audio_gui.exe'))
     Check 'the programs carry the icon as it is now' ($old.Count -eq 0) ($old -join ', ')
+    # (2026-12-29: the 1.2.2 test build could be downloaded by guessing its name.)
+    $bad = @(& (Join-Path $Root 'dev\check-release-lists.ps1'))
+    Check 'a test setup gets a name nobody can guess, and only the tested file is published' ($bad.Count -eq 0) ($bad -join '; ')
     Check 'driver name' ($r.driver_name -eq 'Hovercraft (dev)') $r.driver_name
     Check '32 inputs and 32 outputs' ($r.inputs -eq '32' -and $r.outputs -eq '32') "$($r.inputs)/$($r.outputs)"
     Check 'buffer is the router''s 128' ($r.buffer_pref -eq '128' -and $r.buffer_min -eq '128' -and $r.buffer_max -eq '128')
@@ -313,6 +316,19 @@ try {
     $bad = try { Ctl 'config frames=128 frames=8' } catch { "$_" }
     $st2 = Ctl 'status'
     Check '9 b) ...a buffer that cannot be is refused, and nothing of that request is changed' ($bad -match '^error a buffer is 16 to' -and $st2 -match ' frames=256 ') "$bad | $st2"
+    # 1.2.2 (owner, 2026-12-28): Windows sound for Hovercraft Audio alone. The
+    # status says it for the window (here, on the test clock: never alone), and
+    # "config mode=" takes its three ways only, changing nothing otherwise.
+    Check '9 c) the status says whether the device is for Hovercraft Audio alone (alone, smin, smax, alonenow, alonenote)' ($st2 -match '(?m)^settings [^\r\n]* note="[^"]*" alone=0 smin=\d+ smax=\d+ amin=\d+ alonenow=0 alonenote="" alonelost=0\r?$') $st2
+    $bad = try { Ctl 'config frames=128 mode=sideways' } catch { "$_" }
+    $st3 = Ctl 'status'
+    Check '9 c) ...a way that does not exist is refused, and nothing of that request is changed' ($bad -match '^error mode is shared, auto or exclusive' -and $st3 -match ' frames=256 ') "$bad | $st3"
+    $ok = Ctl 'config mode=auto'
+    Start-Sleep -Milliseconds 500
+    $st3 = Ctl 'status'
+    Check '9 c) ...and "alone" is Windows sound''s only: the test clock stays as it is' ($ok -match '^ok' -and $st3 -match ' alone=0 ' -and $st3 -match 'streaming=1') "$ok | $st3"
+    Ctl 'config mode=shared' | Out-Null
+    Start-Sleep -Milliseconds 500
 
     "10. Two apps sending to the same input are summed, levels apply"
     Ctl 'config frames=128' | Out-Null
@@ -348,7 +364,14 @@ try {
         '{"versions":[]}' | Set-Content (Join-Path $fake 'answer.json') -Encoding ascii
         $srv = Start-Process -FilePath $node.Source -ArgumentList "`"$(Join-Path $Root 'tests\fake-update-server.mjs')`"", "`"$fake`"" -PassThru -WindowStyle Hidden
         try {
-            for ($i = 0; $i -lt 50 -and -not (Test-Path (Join-Path $fake 'port.txt')); $i++) { Start-Sleep -Milliseconds 100 }
+            # (Up to 30 s: on a busy machine Node took longer than the 5 s waited
+            # before, port.txt was not there yet and the whole run stopped on a
+            # "cannot find path": GitHub's build of v1.2.1, 2026-12-24.)
+            for ($i = 0; $i -lt 300 -and -not (Test-Path (Join-Path $fake 'port.txt')); $i++) { Start-Sleep -Milliseconds 100 }
+            if (-not (Test-Path (Join-Path $fake 'port.txt'))) {
+                throw "the tests' own stand-in for the Update server (Node, tests\fake-update-server.mjs) did not start within 30 s: " +
+                      $(if ($srv.HasExited) { "it ended with code $($srv.ExitCode)" } else { 'it is still starting' })
+            }
             $port = (Get-Content (Join-Path $fake 'port.txt') -Raw).Trim()
             $base = "http://127.0.0.1:$port"
             function Set-Answer([string]$url, [string]$hash = $sha) {
@@ -1357,6 +1380,100 @@ try {
         } finally {
             foreach ($p in $quiet, $tone) { if (-not $p.HasExited) { $p | Stop-Process -Force } }
             Remove-Item -LiteralPath (Join-Path $State 'sounds.txt') -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Step '18)' {
+        # 1.2.2 (owner, 2026-12-28, after a review: "the lowest buffer was 480"): a
+        # buffer smaller than Windows shares takes Windows' sound device for
+        # Hovercraft Audio alone. The way was a hidden "config mode=", lost at the
+        # next start, and nothing said what came of it. On the real device here:
+        # it is kept in device.txt, the status says whether the device is alone
+        # now or why not (it plays shared then, never silent), and a size Windows
+        # shares gives the device back to the other programs.
+        Stop-Router
+        $devFile = Join-Path $State 'device.txt'
+        Set-Content -LiteralPath $devFile -Value "kind=wasapi`nname=`ncapture=0`n" -Encoding ascii
+        function Wait-Streams { for ($i = 0; $i -lt 60; $i++) { Start-Sleep -Milliseconds 100; if ((Ctl 'status') -match 'streaming=1') { return } } }
+        $started = $true
+        try { Start-Router -FromFile -WaitSeconds 6 } catch { $started = $false }
+        try {
+            if (-not $started) {
+                Check 'skipped: 18) no Windows playback device here' $true
+                return
+            }
+            $st = Ctl 'status'
+            $smin = if ($st -match ' smin=(\d+)') { [int]$matches[1] } else { 0 }
+            Check '18) the status says the buffers Windows shares on the device, and that it is not alone' ($smin -gt 0 -and $st -match '(?m)^settings [^\r\n]* alone=0 smin=\d+ smax=\d+ amin=\d+ alonenow=0 alonenote=""') $st
+            if ($smin -le 64) {
+                Check 'skipped: 18) Windows shares this device down to 64 frames: nothing smaller to ask for' $true
+                return
+            }
+            $want = if ($smin -gt 128) { 128 } else { 64 }
+            Ctl "config frames=$want mode=auto" | Out-Null
+            Start-Sleep -Milliseconds 600
+            Wait-Streams
+            $st = Ctl 'status'
+            $frames = if ($st -match '(?m)^device [^\r\n]* frames=(\d+)') { [int]$matches[1] } else { -1 }
+            $alone = $st -match ' alone=1 ' -and $st -match ' alonenow=1 ' -and $frames -gt 0 -and $frames -lt $smin
+            $shared = $st -match ' alone=1 ' -and $st -match ' alonenow=0 alonenote="[^"]+"' -and $frames -ge $smin
+            Check "18) a buffer of $want frames: the device alone at a smaller buffer, or shared with the reason said" ($alone -or $shared) $st
+            Check '18) ...and the status counts the periods lost while it has the device alone (alonelost)' ($st -match ' alonenote="[^"]*" alonelost=\d+\r?(\n|$)') $st
+            $file = Get-Content -LiteralPath $devFile -Raw
+            Check '18) ...kept in device.txt (exclusive=1 beside the buffer)' ($file -match '(?m)^exclusive=1' -and $file -match "(?m)^frames=$want") $file
+            if ($alone) {
+                # 2026-12-29, the studio: its interface, through its Windows driver
+                # and held alone, lost hundreds of periods every 10 seconds at every
+                # small buffer, and only the Log said so. The status now counts them
+                # (the window's Settings say it from that count). Here the router is
+                # stopped for 40 ms again and again: each stop is a wake that comes
+                # late, as on such a device. And what was lost and not yet told is
+                # not told as lost at the next buffer (it was: "186 periods lost at
+                # 480 frames" right after going back from 384).
+                Add-Type -Namespace ArTest -Name Stopper -MemberDefinition @'
+[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);
+[DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr process);
+'@ -ErrorAction SilentlyContinue
+                $pr = Get-DevRouter | Select-Object -First 1
+                Start-Sleep -Milliseconds 3500   # (the first 3 s after the sound starts are not counted)
+                $until = (Get-Date).AddSeconds(6)
+                while ((Get-Date) -lt $until) {
+                    [void][ArTest.Stopper]::NtSuspendProcess($pr.Handle)
+                    Start-Sleep -Milliseconds 40
+                    [void][ArTest.Stopper]::NtResumeProcess($pr.Handle)
+                    Start-Sleep -Milliseconds 200
+                }
+                Start-Sleep -Milliseconds 1200
+                $st = Ctl 'status'
+                $lost = if ($st -match ' alonelost=(\d+)') { [int]$matches[1] } else { -1 }
+                Check '18) held alone and losing periods all the time: the status counts them (alonelost, the last 10 s)' ($lost -ge 10) "alonelost=$lost"
+                Ctl 'config frames=0 mode=shared' | Out-Null
+                Start-Sleep -Milliseconds 600
+                Wait-Streams
+                Start-Sleep -Seconds 12   # (a report comes at most every 10 s)
+                $st = Ctl 'status'
+                $sharedFrames = if ($st -match '(?m)^device [^\r\n]* frames=(\d+)') { [int]$matches[1] } else { -1 }
+                $told = @(Get-Content -LiteralPath (Join-Path $State 'router.log') -ErrorAction SilentlyContinue |
+                    Where-Object { $_ -match "(\d+) periods? lost on '[^']*' at $sharedFrames frames" -and [int]$matches[1] -ge 5 })
+                Check '18) ...shared again: nothing lost is counted, and the old buffer''s losses are not told as lost at this one' ($st -match ' alonenow=0 [^\r\n]* alonelost=0' -and $told.Count -eq 0) "$(($st -split "`n" | Where-Object { $_ -match '^settings ' })) | $($told -join ' | ')"
+                Ctl "config frames=$want mode=auto" | Out-Null
+                Start-Sleep -Milliseconds 600
+                Wait-Streams
+            }
+            Stop-Router
+            Start-Router -FromFile -WaitSeconds 8
+            $st = Ctl 'status'
+            Check '18) ...and still chosen after Hovercraft Audio is started again' ($st -match "(?m)^settings [^\r\n]* frames=$want [^\r\n]* alone=1 ") $st
+            Ctl 'config frames=0 mode=shared' | Out-Null
+            Start-Sleep -Milliseconds 600
+            Wait-Streams
+            $st = Ctl 'status'
+            $file = Get-Content -LiteralPath $devFile -Raw
+            $frames = if ($st -match '(?m)^device [^\r\n]* frames=(\d+)') { [int]$matches[1] } else { -1 }
+            Check '18) a size Windows shares: the device is shared again, and the line is gone from device.txt' ($st -match ' alone=0 [^\r\n]*alonenow=0 alonenote=""' -and $frames -ge $smin -and $file -notmatch 'exclusive=') "$st | $file"
+        } finally {
+            Stop-Router
+            Remove-Item -LiteralPath $devFile -Force -ErrorAction SilentlyContinue
         }
     }
 }

@@ -194,8 +194,28 @@ section 8.
   "The interface's own") keeps the device's own rate. On Windows sound another
   rate is converted by Windows; an interface is set to the rate chosen (if it
   cannot do it, the Settings tab says so and it plays at its own).
-- Buffer: smaller is less delay, larger is safer against crackles. On Windows
-  sound about 10 ms is the least.
+- Buffer: smaller is less delay, larger is safer against crackles.
+  On Windows sound the list marks with a tick the buffers at which Windows
+  shares the device with your other programs: on most built-in sound chips
+  that is one buffer, 480 frames (10 ms). The buffers below it are smaller
+  ones the device can run at (often down to 3 ms). At those, Hovercraft Audio
+  takes the device for itself alone: other programs (your browser, a video,
+  Windows' own sounds) are silent on it, and an app's own sound cannot come in
+  as a box, while the apps on Hovercraft Audio play together as before. The
+  window asks before such a buffer is taken. A buffer with a tick shares the
+  device again.
+  If Windows does not give the device alone, Hovercraft Audio plays on
+  shared and Settings says why. Most often its box is off: Windows' Sound
+  settings > More sound settings > your device > Properties > Advanced >
+  "Allow applications to take exclusive control of this device"; tick it and
+  press "Try again" in Settings.
+  Not every device keeps time at the small buffers it offers (an audio
+  interface played through Windows sound often does not). Settings then says
+  that the device loses periods at this buffer, each one a click: choose a
+  bigger one, or the one with a tick. With an interface, its own ASIO driver
+  under "Device" is the way to a small buffer.
+  With an interface, the buffers are the interface's own; some set them in
+  their own window ("Device settings").
 - Microphone (Windows sound only): sends the computer's microphone (Windows'
   default input) into the apps' inputs 1-2. Off unless you turn it on.
 - Start with Windows: Hovercraft Audio starts when you sign in.

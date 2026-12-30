@@ -43,20 +43,24 @@
   everything first: the Update server's folder is the same as main on GitHub
   with no changes of its own, its packages are installed, wrangler is signed
   in (and, for -Test, the AR_TEST_IDS secret holds the test computers'
-  install numbers). -Publish sends only the very file that was tested: its
-  line (version, address, fingerprint, size) must be in TEST_DOWNLOADS
-  already. Then:
-    4. puts the setup into the FILES store (kept when it is there already
-       with this very file),
-    5. -Publish: publishes the server as it is and downloads the setup back
-       from its public address, checking its fingerprint (the server serves
-       only files listed in its lists, and the tested file is in
-       TEST_DOWNLOADS),
+  install numbers). -Publish sends only the very file that was tested: a
+  line with its version, fingerprint and size must be in TEST_DOWNLOADS
+  already. A test setup is stored under a name nobody can guess,
+  HovercraftAudio-Setup-<version>-test-<16 hex digits>.exe, told to the test
+  computers only (the owner, 2026-12-29: a version that is not published must
+  not be downloadable; dev\release-lists.ps1); a published one under its
+  plain name. Then:
+    4. puts the setup into the FILES store under that name (kept when it is
+       there already with this very file),
+    5. -Publish: publishes the server as it is and downloads the tested file
+       back from its test address, checking its fingerprint,
     6. adds the line: -Test to TEST_DOWNLOADS (seen only by the install
        numbers in AR_TEST_IDS, never counted), -Publish to DOWNLOADS (offered
-       to every installed copy at its next weekly look); runs the server's
-       tests and publishes the server. -Test then downloads the setup back
-       from its public address; a wrong file takes the line out again,
+       to every installed copy at its next weekly look) and takes the
+       version's test line out; runs the server's tests and publishes the
+       server; then downloads the setup back from its address: a wrong file
+       takes the change back at once. -Publish then deletes the test copy
+       from the store,
     7. commits res\version.h, the manifest and versions.ts (push it after).
 
   If a step after 4 fails, run the same command again with -NoBuild: the
@@ -86,6 +90,7 @@ $stamp = "$setup.stamp.txt"   # (dev\package.ps1 knows this name too: it takes a
 $filesUrl = 'https://harmony-plus.samzpaul.workers.dev/files/'
 $fileKey = "hovercraft-audio/$setupName"
 $url = "$filesUrl$fileKey"
+. (Join-Path $PSScriptRoot 'release-lists.ps1')
 
 if ($Test -and $Publish) { throw 'Either -Test (the test computers only) or -Publish (everyone), not both.' }
 # A setup that goes out is built with its tests run (audit of 1.2.0, BLD-1).
@@ -260,7 +265,7 @@ if (-not $NoBuild) {
       "built=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))", "unit-tests=$ran", "suite=$ran") |
         Set-Content -LiteralPath $stamp -Encoding ascii
 }
-$line = "    { version: `"$Version`", url: `"$url`", sha256: `"$sha`", size: $size },"
+$line = Format-SetupLine $Version $url $sha $size   # (as a published setup is listed)
 $why = Test-Stamp $sha
 $st = Read-Stamp
 ""
@@ -289,25 +294,19 @@ if ($why) { throw "$setupName is not sent: $why. $rebuild" }
 $list = if ($Test) { 'TEST_DOWNLOADS' } else { 'DOWNLOADS' }
 $vt = Join-Path $Server 'src\versions.ts'
 $text = [IO.File]::ReadAllText($vt)
-# Already in THIS list? (The same line in TEST_DOWNLOADS must not stop -Publish
-# of the tested file: review 2026-12-12, it never published then.)
-$listMatch = [regex]::Match($text, "export const $list[^=]*=\s*\{(?:\s*//[^\n]*)*\s*`"hovercraft-audio`": \[(?<inside>[^\]]*)\]")
-if (-not $listMatch.Success) { throw "versions.ts has no `"hovercraft-audio`" list in $list." }
-$listed = $listMatch.Groups['inside'].Value.Contains($line.Trim())
-if (-not $listed -and -not $text.Contains($line.Trim()) -and $text -match "version: `"$([regex]::Escape($Version))`"") {
-    throw "$Version is in the Update server's lists already, with another file: nothing was sent."
-}
-# -Publish sends only the very file that was tested on the test computers: its
-# exact line (version, address, fingerprint, size) is in TEST_DOWNLOADS already
-# (1.0.0 bug round, 2026-12-13).
-$testMatch = [regex]::Match($text, "export const TEST_DOWNLOADS[^=]*=\s*\{(?:\s*//[^\n]*)*\s*`"hovercraft-audio`": \[(?<inside>[^\]]*)\]")
-$tested = $testMatch.Success -and $testMatch.Groups['inside'].Value.Contains($line.Trim())
-if ($Publish -and -not $tested) {
-    throw "This setup is not the one tested: its line is not in TEST_DOWNLOADS (try it first with -Test, on the very same file). Nothing was sent."
-}
+# Where this file goes, and what is there of it already (dev\release-lists.ps1):
+# a test setup under a name nobody can guess, a published one under its plain
+# name; -Publish only of the very file that was tested; the same number with
+# another file refused. (A line that is there already is kept: this run again.)
+$plan = Get-ReleasePlan $text $(if ($Test) { 'test' } else { 'publish' }) $Version $sha $size $filesUrl
+$url = $plan.url
+$fileKey = $url.Substring($filesUrl.Length)
+$line = Format-SetupLine $Version $url $sha $size
+$listed = $plan.listed
 # Whether the server serves this file now: it serves only files named in its
 # lists (1.0.0 bug round, 2026-12-13), and a line already there is live.
-$served = $text.Contains($line.Trim())
+$served = $listed
+if ($Test) { "test address (told to the test computers only): $url" }
 
 function Get-Public([string]$from) {
     $back = Join-Path ([IO.Path]::GetTempPath()) "HovercraftAudio-check-$Version.exe"
@@ -324,11 +323,11 @@ function Get-Public([string]$from) {
 # The public file, waited for: a file just stored (or just asked for while it
 # was not there yet) can take a minute or more to reach every place
 # (2026-12-11, 0.2.4: a "not there" asked first was remembered for a minute).
-function Wait-Public([string]$want) {
+function Wait-Public([string]$from, [string]$want) {
     $got = ''
     for ($i = 0; $i -lt 30 -and $got -ne $want; $i++) {
         if ($i) { Start-Sleep -Seconds 5 }
-        $got = Get-Public $url
+        $got = Get-Public $from
     }
     return $got
 }
@@ -340,9 +339,9 @@ Push-Location $Server
 try { $keys = (& npx.cmd wrangler kv key list --binding FILES --remote --prefix $fileKey 2>$null) -join "`n" } finally { Pop-Location }
 if ($LASTEXITCODE) { throw 'wrangler kv key list failed: nothing was sent.' }
 if ($keys.Contains("`"$fileKey`"") -and $served) {
-    $have = Wait-Public $sha
+    $have = Wait-Public $url $sha
     if ($have -ne $sha) { throw "$url is in the store already with another file ('$have'): nothing more was sent. Use a new version." }
-    "$setupName is in the store already with this file: kept"
+    "$fileKey is in the store already with this file: kept"
 } else {
     # (Stored before but in no list: never served to anyone, so it is put again
     # with this file; a run that broke off before its line leaves it so.)
@@ -352,14 +351,13 @@ if ($keys.Contains("`"$fileKey`"") -and $served) {
     "stored: $fileKey"
 }
 
-# 5. -Publish: the server as it is (it serves the tested file, listed in
-# TEST_DOWNLOADS), then the file from its public address, as an installed copy
-# gets it, before every copy is offered it.
-if ($Publish) {
+# 5. -Publish: the server as it is, then the tested file from its test address,
+# as the test computers got it, before anything is changed for everyone.
+if ($Publish -and $plan.tested) {
     if (Invoke-Server @('deploy')) { throw 'wrangler deploy failed: the list was NOT changed.' }
-    $backSha = Wait-Public $sha
-    if ($backSha -ne $sha) { throw "The file at $url is not the one built here ('$backSha'). The server list was NOT changed." }
-    "public download checked: $url"
+    $backSha = Wait-Public $plan.testUrl $sha
+    if ($backSha -ne $sha) { throw "The tested file at its test address is not the one built here ('$backSha'). The server list was NOT changed." }
+    "the tested file checked at its test address"
 }
 
 # 6. The Update server: the line, its tests, and publish.
@@ -372,29 +370,30 @@ function Publish-Server([string]$failed) {
     } finally { Pop-Location }
     if (Invoke-Server @('deploy')) { throw "wrangler deploy failed: $failed In harmony-update-server run npx.cmd wrangler deploy (or this again with -NoBuild)." }
 }
-if (-not $listed) {
-    $m = [regex]::Match($text, "export const $list[^=]*=\s*\{(?:\s*//[^\n]*)*\s*`"hovercraft-audio`": \[(?<inside>[^\]]*)\]")
-    if (-not $m.Success) { throw "versions.ts has no `"hovercraft-audio`" list in $list." }
-    $inside = $m.Groups['inside'].Value.TrimEnd()
-    $newInside = if ($inside.Trim()) { "$inside`n$line`n  " } else { "`n$line`n  " }
-    $text = $text.Substring(0, $m.Groups['inside'].Index) + $newInside + $text.Substring($m.Groups['inside'].Index + $m.Groups['inside'].Length)
-    [IO.File]::WriteAllText($vt, $text, (New-Object System.Text.UTF8Encoding $false))
-}
+if (-not $listed) { $text = Add-SetupLine $text $list $line }
+# A published version is no test any more: its test line goes with the same
+# change, so its test copy is served to nobody from then on.
+if ($Publish -and $plan.tested) { $text = Remove-SetupLine $text 'TEST_DOWNLOADS' $Version }
+if ($text -ne $before) { [IO.File]::WriteAllText($vt, $text, (New-Object System.Text.UTF8Encoding $false)) }
 Publish-Server 'NOT published.'
-if ($Test) {
-    # Served only now that it is listed: the file from its public address, as
-    # the test computers get it. A wrong one takes the line out again.
-    $backSha = Wait-Public $sha
-    if ($backSha -ne $sha) {
-        if (-not $listed) {
-            [IO.File]::WriteAllText($vt, $before, (New-Object System.Text.UTF8Encoding $false))
-            Publish-Server 'the line of a wrong file may still be live (the test computers would refuse that file).'
-        }
-        throw "The file at $url is not the one built here ('$backSha'). Its line was taken out again: nothing is offered."
+# Served only now that it is listed: the file from its public address, as the
+# copies get it. A wrong one takes the change back at once (a copy that was
+# offered it meanwhile refuses it: the fingerprint is checked there too).
+$backSha = Wait-Public $url $sha
+if ($backSha -ne $sha) {
+    if ($text -ne $before) {
+        [IO.File]::WriteAllText($vt, $before, (New-Object System.Text.UTF8Encoding $false))
+        Publish-Server 'the line of a wrong file may still be live (the programs would refuse that file).'
     }
-    "public download checked: $url"
+    throw "The file at $url is not the one built here ('$backSha'). Its line was taken out again: nothing is offered."
 }
-
+"public download checked: $url"
+if ($Publish -and $plan.tested) {
+    # The test copy, in no list any more: out of the store.
+    $testKey = $plan.testUrl.Substring($filesUrl.Length)
+    if (Invoke-Server @('kv', 'key', 'delete', $testKey, '--binding', 'FILES', '--remote')) { "!! $testKey could not be deleted from the FILES store: delete it by hand (it is served to nobody: no list names it)." }
+    else { "the test copy is out of the store: $testKey" }
+}
 # 7. The version and the list, committed: the live server must match main.
 $what = if ($Test) { "test build: offered to the owner's test computers only" } else { 'released: offered by the Update server to every copy' }
 # (git's warnings, such as about line endings, come on stderr; Windows PowerShell

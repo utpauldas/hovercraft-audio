@@ -632,6 +632,151 @@
         CHECK(gl::SettingsCommand(now, 48000, 0, true, false).empty());
         CHECK(gl::FramesText(480, 48000) == "480 frames (10.0 ms)" && gl::FramesText(256, 0) == "256 frames");
     }
+    // Smaller buffers on Windows sound (1.2.2; owner, 2026-12-28, after a review:
+    // "the lowest buffer was 480 ... while Windows Audio goes down much more").
+    // The sizes Windows shares carry a tick; smaller ones take the device for
+    // Hovercraft Audio alone and are asked about first.
+    {
+        using K = gl::BufferKind;
+        // A built-in chip, shared: Windows gives 480 alone. With the router of
+        // 1.2.2 (it says what Windows shares: smin, smax) the smaller sizes are
+        // offered as "alone", 480 has the tick, nothing larger is offered.
+        CHECK(gl::BufferKindOf(480, false, 480, 480, 480, 480) == K::Shared);
+        CHECK(gl::BufferKindOf(128, false, 480, 480, 480, 480) == K::Alone);
+        CHECK(gl::BufferKindOf(64, false, 480, 480, 480, 480) == K::Alone);
+        CHECK(gl::BufferKindOf(512, false, 480, 480, 480, 480) == K::No);
+        // The same device held alone: it allows any size now (fmin, fmax 0), and
+        // the tick still sits where Windows shares.
+        CHECK(gl::BufferKindOf(480, false, 0, 0, 480, 480) == K::Shared);
+        CHECK(gl::BufferKindOf(144, false, 0, 0, 480, 480) == K::Alone);
+        CHECK(gl::BufferKindOf(1024, false, 0, 0, 480, 480) == K::No);
+        // A driver that shares small sizes too (128..480): those have the tick.
+        CHECK(gl::BufferKindOf(128, false, 128, 480, 128, 480) == K::Shared);
+        CHECK(gl::BufferKindOf(256, false, 128, 480, 128, 480) == K::Shared);
+        CHECK(gl::BufferKindOf(96, false, 128, 480, 128, 480) == K::Alone);
+        // An older router (no smin): the list as it was, nothing "alone".
+        CHECK(gl::BufferKindOf(480, false, 480, 480, 0, 0) == K::Shared);
+        CHECK(gl::BufferKindOf(128, false, 480, 480, 0, 0) == K::No);
+        CHECK(gl::BufferKindOf(128, false, 0, 0, 0, 0) == K::Shared);  // nothing known: every size, as before
+        // An interface: its own sizes, no tick and nothing to warn of.
+        CHECK(gl::BufferKindOf(128, true, 16, 1024, 0, 0) == K::Plain);
+        CHECK(gl::BufferKindOf(2048, true, 16, 1024, 0, 0) == K::No);
+        CHECK(gl::BufferKindOf(128, true, 0, 0, 480, 480) == K::Plain);
+
+        // The device's own smallest when held alone (a laptop's Realtek chip: 3 ms,
+        // 144 frames): smaller sizes became that one, so they are not offered.
+        CHECK(gl::BufferKindOf(144, false, 480, 480, 480, 480, 144) == K::Alone);
+        CHECK(gl::BufferKindOf(128, false, 480, 480, 480, 480, 144) == K::No);
+        CHECK(gl::BufferKindOf(256, false, 480, 480, 480, 480, 144) == K::Alone);
+        CHECK(gl::BufferKindOf(480, false, 480, 480, 480, 480, 144) == K::Shared);
+        // ...and it is in the list even when it is none of the usual sizes.
+        const std::vector<int> usual = gl::BufferSizes(480, 144), odd = gl::BufferSizes(441, 133);
+        CHECK(usual.size() == 11 && usual.front() == 64 && usual.back() == 2048);
+        CHECK(odd.size() == 12 && std::find(odd.begin(), odd.end(), 133) != odd.end() && std::is_sorted(odd.begin(), odd.end()));
+        CHECK(gl::BufferSizes(0, 133).size() == 11 && gl::BufferSizes(128, 144).size() == 11);  // an older router; nothing below what is shared
+
+        CHECK(gl::BufferText(128, 48000, true) == "128 frames (2.7 ms), alone");
+        CHECK(gl::BufferText(480, 48000, false) == "480 frames (10.0 ms)");
+
+        // The warning names what it costs: the very thing sharing was chosen for.
+        const std::string w = gl::AloneWarning(128, 48000, 480);
+        CHECK(w.find("480 frames (10.0 ms)") != std::string::npos && w.find("128 frames (2.7 ms)") != std::string::npos);
+        CHECK(w.find("for itself alone") != std::string::npos && w.find("other programs") != std::string::npos &&
+              w.find("silent") != std::string::npos && w.find("with a tick") != std::string::npos);
+
+        // The line under the field.
+        CHECK(gl::BufferHint(false, 480, 480, 480, 480, 48000).find("here 480 frames (10.0 ms) only") != std::string::npos);
+        CHECK(gl::BufferHint(false, 480, 480, 480, 480, 48000).find("for Hovercraft Audio alone") != std::string::npos);
+        CHECK(gl::BufferHint(false, 128, 480, 128, 480, 48000).find("128 frames (2.7 ms) and larger") != std::string::npos);
+        CHECK(gl::BufferHint(false, 480, 480, 0, 0, 48000).find("needs an interface's own ASIO driver") != std::string::npos);  // an older router
+        CHECK(gl::BufferHint(true, 16, 1024, 0, 0, 48000).find("the interface may round it") != std::string::npos);
+
+        // The router's words about it, read; Save sends the way with the buffer.
+        gl::ChosenSettings c;
+        CHECK(gl::SettingsLine("settings rate=0 frames=128 capture=1 rates=\"44100,48000\" note=\"\" alone=1 smin=480 smax=480 amin=144 "
+                               "alonenow=0 alonenote=\"'Speakers (Realtek(R) Audio)': exclusive mode is turned off in Windows' sound settings\"", c));
+        CHECK(c.alone && c.smin == 480 && c.smax == 480 && c.amin == 144 && !c.aloneNow && c.frames == 128 &&
+              c.aloneNote == "'Speakers (Realtek(R) Audio)': exclusive mode is turned off in Windows' sound settings");
+        CHECK(gl::SettingsLine("settings rate=0 frames=0 capture=0 rates=\"\" note=\"\"", c) && !c.alone && c.smin == 0 && !c.aloneNow &&
+              c.aloneNote.empty());  // an older router's line
+        gl::ChosenSettings now;
+        now.known = true;
+        CHECK(gl::SettingsCommand(now, 0, 128, false, true, true) == "config frames=128 mode=auto");
+        now.frames = 128;
+        now.alone = true;
+        CHECK(gl::SettingsCommand(now, 0, 128, false, true, true).empty());
+        CHECK(gl::SettingsCommand(now, 0, 0, false, true, false) == "config frames=0 mode=shared");  // a size with a tick again
+        CHECK(gl::SettingsCommand(now, 0, 64, false, true, true) == "config frames=64");
+        now.alone = false;
+        CHECK(gl::SettingsCommand(now, 0, 256, false, false, true) == "config frames=256");  // an interface: never
+
+        // What came of it, under the field.
+        gl::ChosenSettings s;
+        CHECK(gl::AloneLine(s, 480, 48000).text.empty());  // not chosen: nothing
+        s.alone = true;
+        s.frames = 128;
+        CHECK(gl::AloneLine(s, 480, 48000).text.empty());  // chosen, the router has not said yet
+        s.aloneNow = true;
+        gl::AloneSaid said = gl::AloneLine(s, 128, 48000);
+        CHECK(!said.warn && said.text.find("for itself") != std::string::npos && said.text.find("took") == std::string::npos);
+        said = gl::AloneLine(s, 144, 48000);  // the device's smallest is 3 ms
+        CHECK(!said.warn && said.text.find("The device took 144 frames (3.0 ms), the nearest it has to 128.") != std::string::npos);
+        s.aloneNow = false;
+        s.aloneNote = "'Speakers (Realtek(R) Audio)': exclusive mode is turned off in Windows' sound settings";
+        said = gl::AloneLine(s, 480, 48000);
+        CHECK(said.warn && said.text.find("it plays shared, at 480 frames (10.0 ms)") != std::string::npos &&
+              said.text.find("Allow applications to take exclusive control of this device") != std::string::npos &&
+              said.text.find("Try again") != std::string::npos);
+        s.aloneNote = "'Speakers' is held by another program in exclusive mode";
+        said = gl::AloneLine(s, 480, 48000);
+        CHECK(said.warn && said.text.find("another program holds the device") != std::string::npos &&
+              said.text.find("Close the program") != std::string::npos);
+        s.aloneNote = "'Speakers' does not take 44100 Hz in exclusive mode (0x88890008)";
+        said = gl::AloneLine(s, 480, 48000);
+        CHECK(said.warn && said.text.find("does not take this sample rate") != std::string::npos &&
+              said.text.find("Windows' own") != std::string::npos);
+        s.aloneNote = "something else";
+        CHECK(gl::AloneLine(s, 480, 48000).text.find("(something else)") != std::string::npos);
+        CHECK(gl::AloneLine(s, 480, 48000).again);  // Windows did not give it: "Try again" is offered
+
+        // Held alone, the device does not keep time at this buffer (the studio's
+        // interface through its Windows driver, 2026-12-29: 1684 periods lost in
+        // 10 seconds at 144 frames, and only the Log said so): the Settings say
+        // it, and what to do. One lost period in minutes (a laptop's own chip)
+        // is not that.
+        gl::ChosenSettings lost;
+        CHECK(gl::SettingsLine("settings rate=0 frames=144 capture=1 rates=\"48000\" note=\"\" alone=1 smin=480 smax=480 amin=144 "
+                               "alonenow=1 alonenote=\"\" alonelost=1684", lost));
+        CHECK(lost.aloneNow && lost.aloneLost == 1684 && lost.aloneNote.empty());
+        CHECK(gl::AloneLosing(lost));
+        said = gl::AloneLine(lost, 144, 48000);
+        CHECK(said.warn && !said.again);  // nothing to ask Windows again for
+        CHECK(said.text.find("does not keep time at 144 frames (3.0 ms)") != std::string::npos);
+        CHECK(said.text.find("1684 periods lost in the last 10 seconds") != std::string::npos);
+        CHECK(said.text.find("Choose a bigger buffer") != std::string::npos && said.text.find("with a tick") != std::string::npos);
+        CHECK(said.text.find("for itself") == std::string::npos);  // in place of the plain line
+        lost.aloneLost = 1;  // one in the last 10 seconds: the plain line
+        CHECK(!gl::AloneLosing(lost));
+        said = gl::AloneLine(lost, 144, 48000);
+        CHECK(!said.warn && !said.again && said.text.find("for itself") != std::string::npos);
+        lost.aloneLost = gl::kAloneLostMany;  // one a second: said
+        CHECK(gl::AloneLosing(lost) && gl::AloneLine(lost, 144, 48000).warn);
+        lost.aloneLost = gl::kAloneLostMany - 1;
+        CHECK(!gl::AloneLosing(lost));
+        lost.aloneLost = 500;
+        lost.aloneNow = false;  // not alone (shared): the count is of nothing
+        CHECK(!gl::AloneLosing(lost));
+        lost.aloneNow = true;
+        lost.alone = false;  // not chosen
+        CHECK(!gl::AloneLosing(lost) && gl::AloneLine(lost, 144, 48000).text.empty());
+        // An older router's line has no such field: nothing lost.
+        CHECK(gl::SettingsLine("settings rate=0 frames=144 capture=1 rates=\"\" note=\"\" alone=1 smin=480 smax=480 amin=144 alonenow=1 alonenote=\"\"", lost) &&
+              lost.aloneLost == 0 && !gl::AloneLosing(lost));
+        // A reason that only looks like the field does not become the count.
+        CHECK(gl::SettingsLine("settings rate=0 frames=144 capture=1 rates=\"\" note=\"\" alone=1 smin=480 smax=480 amin=144 alonenow=0 "
+                               "alonenote=\"exclusive mode is turned off\" alonelost=0", lost) &&
+              lost.aloneLost == 0 && lost.aloneNote == "exclusive mode is turned off");
+    }
     // L1) Cable links (owner, 2026-12-20): linking VirtualDJ's L and R to the
     // speakers gives each its own route at its own level; a link level adds to
     // both; unlinking keeps the sound; the link rides along in undo and presets.

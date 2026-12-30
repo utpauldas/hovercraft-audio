@@ -185,6 +185,12 @@
         CHECK(other == "kind=wasapi\nname=\ncapture=1\nrate=44100\n");
         CHECK(ar::ParseDeviceFile(other).rate == 44100 && ar::ParseDeviceFile(other).frames == 0);
         CHECK(ar::MergeDeviceText(routers, "asio", "ASIO4ALL v2", true) == "kind=asio\nname=ASIO4ALL v2\ncapture=1\nrate=44100\n");
+        // 1.2.2: "the device for Hovercraft Audio alone" (exclusive=1) belongs to
+        // the buffer: it stays with the same device, and goes with the buffer when
+        // another device is chosen in the setup.
+        const std::string alone = "kind=wasapi\nname=\ncapture=1\nrate=0\nframes=128\nexclusive=1\n";
+        CHECK(ar::MergeDeviceText(alone, "wasapi", "", true) == alone);
+        CHECK(ar::MergeDeviceText(alone, "asio", "Focusrite USB ASIO", true) == "kind=asio\nname=Focusrite USB ASIO\ncapture=1\nrate=0\n");
     }
 
     // GAP-2: the setup never looked at the version installed: an older setup run

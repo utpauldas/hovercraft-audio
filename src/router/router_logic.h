@@ -159,12 +159,67 @@ inline std::string DeviceChosenLine(const std::string& where, const std::string&
 
 // The same for the rate, buffer and microphone of the window's Settings
 // ("config"), as they stand after the change. 0: the device's own.
-inline std::string SettingsChosenLine(uint32_t rate, uint32_t frames, bool microphone) {
+// alone: Windows sound for Hovercraft Audio alone was chosen with that buffer
+// (1.2.2); said only then, so the line reads as before otherwise.
+inline std::string SettingsChosenLine(uint32_t rate, uint32_t frames, bool microphone, bool alone = false) {
     return "settings chosen in the window or by a command: " +
            (rate ? "rate " + std::to_string(rate) + " Hz" : std::string("the device's own rate")) + ", " +
            (frames ? "buffer " + std::to_string(frames) + " frames" : std::string("the device's own buffer")) +
-           ", microphone " + (microphone ? "on" : "off");
+           ", microphone " + (microphone ? "on" : "off") +
+           (alone ? ", the device for Hovercraft Audio alone (other programs are silent on it)" : "");
 }
+
+// ---------------------------------------------------------------------------
+// Windows sound for Hovercraft Audio alone (1.2.2; owner, 2026-12-28, after a
+// review: "the lowest buffer was 480"). Shared with other programs, Windows
+// gives a built-in chip one buffer, most often 480 frames; smaller ones need
+// the device alone (Windows' exclusive mode), and then no other program plays
+// on it. The window's Settings offer them with a warning; "config mode=auto"
+// asks for it (shared when Windows does not give the device), and it is kept.
+
+// The ways "config mode=" takes.
+inline bool ModeKnown(const std::string& mode) { return mode == "shared" || mode == "auto" || mode == "exclusive"; }
+
+// What the status' "settings" line says of it, after the older fields:
+//   alone=1       a buffer for Hovercraft Audio alone is chosen
+//   smin, smax    the buffers Windows shares on this device (0: not known)
+//   amin          the smallest buffer the device runs at when held alone (0: not known)
+//   alonenow=1    it has the device alone now
+//   alonenote     why Windows did not give it alone (empty: it did, or not asked)
+//   alonelost     periods lost in the last 10 seconds while it has the device alone
+//                 (last, after the older fields)
+inline std::string AloneFields(bool chosen, uint32_t sharedMin, uint32_t sharedMax, uint32_t aloneMin, bool now,
+                               std::string note, uint32_t lost = 0) {
+    for (char& ch : note)
+        if (ch == '"') ch = '\'';
+    return std::string(" alone=") + (chosen ? "1" : "0") + " smin=" + std::to_string(sharedMin) + " smax=" +
+           std::to_string(sharedMax) + " amin=" + std::to_string(aloneMin) + " alonenow=" + (now ? "1" : "0") +
+           " alonenote=\"" + note + "\" alonelost=" + std::to_string(lost);
+}
+
+// Periods lost while the device is held alone, the last 10 seconds, second by
+// second. Not every device keeps time at the small buffers it offers when it
+// is held alone (the studio's interface through its Windows driver,
+// 2026-12-29: at 144, 256 and 384 frames hundreds of periods lost every 10
+// seconds, where a laptop's own chip lost none): the window's Settings say so
+// from this count. Cleared when the sound starts again: what was lost before
+// was at the other buffer.
+struct AloneLost {
+    uint32_t second[10] = {};
+    int at = 0;
+    void Clear() {
+        for (uint32_t& s : second) s = 0;
+        at = 0;
+    }
+    // One more second, with the periods lost in it: the 10 seconds' sum.
+    uint32_t Add(uint64_t lost) {
+        second[at] = lost > 1000000 ? 1000000u : static_cast<uint32_t>(lost);
+        at = (at + 1) % 10;
+        uint32_t sum = 0;
+        for (uint32_t s : second) sum += s;
+        return sum;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Who is in a place, for the log. The places are looked at every 50 ms

@@ -311,6 +311,43 @@ struct Stream {
         return true;
     }
 
+    // What Windows' shared engine offers on that device, without opening a
+    // stream: its smallest and largest period (frames at its own rate) and that
+    // rate. These are the buffers at which other programs keep their sound; the
+    // window marks them with a tick also while the device is held alone (1.2.2).
+    // False: not known.
+    // aloneMin: the device's own smallest period (frames at that rate), the
+    // smallest buffer it can run at when held alone (a laptop's Realtek chip:
+    // 3 ms, 144 frames at 48 kHz; smaller sizes asked for became that one).
+    static bool SharedPeriods(IMMDeviceEnumerator* en, EDataFlow flow, const std::wstring& id, uint32_t& mn, uint32_t& mx,
+                              uint32_t& mixRate, uint32_t& aloneMin) {
+        mn = mx = mixRate = aloneMin = 0;
+        Stream probe;
+        std::string unused;
+        if (!probe.Find(en, flow, id, unused)) return false;
+        IAudioClient3* c3 = nullptr;
+        if (SUCCEEDED(probe.dev->Activate(__uuidof(IAudioClient3), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&c3))) && c3) {
+            WAVEFORMATEX* mix = nullptr;
+            if (SUCCEEDED(c3->GetMixFormat(&mix)) && mix) {
+                mixRate = mix->nSamplesPerSec;
+                UINT32 def = 0, fund = 0, lo = 0, hi = 0;
+                if (SUCCEEDED(c3->GetSharedModeEnginePeriod(mix, &def, &fund, &lo, &hi)) && lo && hi >= lo) {
+                    mn = lo;
+                    mx = hi;
+                } else {
+                    mn = mx = def ? def : mixRate / 100;  // as OpenShared falls back: Windows' normal 10 ms
+                }
+                REFERENCE_TIME devDef = 0, devMin = 0;
+                if (SUCCEEDED(c3->GetDevicePeriod(&devDef, &devMin)) && devMin > 0)
+                    aloneMin = static_cast<uint32_t>((devMin * mixRate + 9999999) / 10000000);
+                CoTaskMemFree(mix);
+            }
+            c3->Release();
+        }
+        probe.Close();
+        return mn != 0;
+    }
+
     bool Finish(bool withEvent = true) {
         UINT32 n = 0;
         client->GetBufferSize(&n);
@@ -532,19 +569,38 @@ public:
             error = "no Windows audio";
             return false;
         }
-        const uint32_t wantRate = cfg.chosenRate ? cfg.chosenRate : cfg.rate ? cfg.rate : 48000;
+        // What Windows shares on this device (the window's ticks), and its own rate.
+        uint32_t mixRate = 0;
+        Stream::SharedPeriods(en_, eRender, cfg.renderId, sharedMin_, sharedMax_, mixRate, aloneMin_);
+        // Alone (exclusive) at the rate chosen in Settings; none chosen: at
+        // Windows' own rate for the device, the one it plays at when shared, so
+        // that the apps do not have to change their rate with the buffer (1.2.2;
+        // before, 48000 whatever the device's own).
+        const uint32_t wantRate = cfg.chosenRate ? cfg.chosenRate : mixRate ? mixRate : cfg.rate ? cfg.rate : 48000;
         const uint32_t wantFrames = cfg.frames ? cfg.frames : 128;
         bool ok = false;
         std::string exErr;
         rateNote_.clear();
+        note_.clear();
+        aloneNote_.clear();
+        alone_ = false;
         converted_ = 0;
-        if (cfg.mode != "shared") {
+        // "auto" (a buffer for Hovercraft Audio alone, from the window's Settings)
+        // asks for the device alone only at a buffer Windows does not share: on a
+        // device that shares that size too (another default device, a headset),
+        // other programs keep their sound.
+        const bool tryAlone = cfg.mode == "exclusive" || (cfg.mode == "auto" && (!sharedMin_ || wantFrames < sharedMin_));
+        if (tryAlone) {
             ok = out_.OpenExclusive(en_, eRender, cfg.renderId, wantRate, wantFrames, exErr);
             if (!ok) out_.Close();
+            alone_ = ok;
         }
         if (!ok && cfg.mode != "exclusive") {
             ok = out_.OpenShared(en_, eRender, cfg.renderId, wantFrames, error);
-            if (ok && !exErr.empty()) note_ = "exclusive not possible: " + exErr;
+            if (ok && !exErr.empty()) {
+                note_ = "exclusive not possible: " + exErr;
+                aloneNote_ = exErr;  // said in the window's Settings: it plays shared, and why
+            }
             // The rate chosen in Settings, when Windows runs another: Windows
             // converts it. One it would not take plays at Windows' own rate.
             if (ok && cfg.chosenRate && out_.rate != cfg.chosenRate) {
@@ -821,6 +877,11 @@ public:
     // The periods Windows could give in this mode (exclusive: not known, any is tried).
     uint32_t MinFrames() const override { return out_.shared ? out_.minFrames : 0; }
     uint32_t MaxFrames() const override { return out_.shared ? out_.maxFrames : 0; }
+    uint32_t SharedMinFrames() const override { return sharedMin_; }
+    uint32_t SharedMaxFrames() const override { return sharedMax_; }
+    uint32_t AloneMinFrames() const override { return aloneMin_; }
+    bool Alone() const override { return alone_; }
+    std::string AloneNote() const override { return aloneNote_; }
     // As opened, even after the microphone went away (its channels are silent then).
     uint32_t InChannels() const override { return inChannels_; }
     uint32_t OutChannels() const override { return out_.channels; }
@@ -885,6 +946,10 @@ private:
     std::vector<float> packet_;  // one packet decoded
     std::string inError_, inNote_, note_;
     std::string rateNote_;               // the chosen rate could not be had (why)
+    uint32_t sharedMin_ = 0, sharedMax_ = 0;  // the periods Windows shares on this device (0: not known)
+    uint32_t aloneMin_ = 0;              // the device's own smallest period: the least it runs at when held alone
+    bool alone_ = false;                 // opened in exclusive mode: no other program's sound on the device
+    std::string aloneNote_;              // asked for alone and not given: why (it plays shared)
     uint32_t converted_ = 0;             // Windows' own rate, when it converts to the chosen one
     DefaultWatch* watch_ = nullptr;      // Windows' default device, when it is followed
     std::atomic<uint32_t> reopen_{0};    // kOutputGone / kInputGone

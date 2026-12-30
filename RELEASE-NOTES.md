@@ -1,5 +1,30 @@
 # Hovercraft Audio - Release notes
 
+## 1.2.2
+
+- **Smaller buffers on Windows sound:** without an interface, the smallest
+  buffer was the one Windows gives when it shares the sound device with your
+  other programs, on most built-in chips 480 frames (10 ms). The Settings
+  tab's Buffer list now also offers the smaller buffers the device itself can
+  run at (a laptop's chip here: 144 frames, 3 ms). At those, Hovercraft Audio
+  takes the device for itself alone: other programs (your browser, a video,
+  Windows' own sounds) are silent on it, and the apps on Hovercraft Audio play
+  together as before. So the list marks the buffers that share the device
+  with a tick, and asks before a smaller one is taken, saying what it costs.
+  A buffer with a tick shares the device again.
+- If Windows does not give the device alone (its box "Allow applications to
+  take exclusive control of this device" is off, or another program holds the
+  device), Hovercraft Audio plays on shared, and Settings says why and what to
+  do, with a "Try again" button.
+- Not every device keeps time at the small buffers it offers. When it loses
+  periods at the buffer chosen (each one a click), Settings says so and what
+  to do: a bigger buffer, or the one with a tick.
+- The choice is kept with the buffer, also after Hovercraft Audio is started
+  again. The top line of the window says when the device is "for Hovercraft
+  Audio alone".
+- While Hovercraft Audio is off, apps on it play straight to the device, and
+  share it as before.
+
 ## 1.2.1
 
 - **A name of your own for a box:** double-click a box and type a name, for

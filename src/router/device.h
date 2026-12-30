@@ -19,7 +19,9 @@ struct DeviceConfig {
     bool loopback = false;      // null device only: outputs come back as inputs
     bool exclusive = false;     // null device only: one program at a time, like a single-client ASIO driver
     // WASAPI: shared (the default: other programs keep playing on that device),
-    // exclusive, or auto (exclusive, else shared). Exclusive only when asked for.
+    // exclusive, or auto (exclusive, else shared). Exclusive only when asked for:
+    // "auto" is what a buffer smaller than Windows shares stands for in the
+    // window's Settings (kept in device.txt as exclusive=1; 1.2.2).
     std::string mode = "shared";
     std::wstring renderId;      // empty: Windows' default output
     std::wstring captureId;     // empty: Windows' default input
@@ -66,6 +68,21 @@ public:
     // The buffer sizes the device allows (0: any).
     virtual uint32_t MinFrames() const { return 0; }
     virtual uint32_t MaxFrames() const { return 0; }
+    // Windows sound: the periods Windows' shared engine offers on this device
+    // (0: not known), whichever way it is opened now. These are the buffers at
+    // which other programs keep their sound: the window marks them with a tick,
+    // and offers smaller ones with a warning (owner, 2026-12-28, after a review:
+    // "the lowest buffer was 480").
+    virtual uint32_t SharedMinFrames() const { return 0; }
+    virtual uint32_t SharedMaxFrames() const { return 0; }
+    // ...whether Hovercraft Audio has the device for itself alone now (Windows'
+    // exclusive mode: smaller buffers, and other programs are silent on it), and
+    // why Windows did not give it alone when that was asked (empty: it did, or
+    // it was not asked): it plays shared then.
+    // ...the smallest buffer the device runs at when held alone (0: not known).
+    virtual uint32_t AloneMinFrames() const { return 0; }
+    virtual bool Alone() const { return false; }
+    virtual std::string AloneNote() const { return {}; }
     // The device asked to be opened again (an ASIO driver's rate or buffer
     // changed; Windows sound: its device went away, its microphone stopped, or
     // Windows' default device changed). Windows sound says so from WaitPeriod

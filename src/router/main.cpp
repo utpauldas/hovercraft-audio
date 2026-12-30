@@ -309,6 +309,11 @@ uint32_t g_devMinFrames = 0, g_devMaxFrames = 0;
 std::vector<uint32_t> g_devRates;  // rates the device can be set to (empty: any)
 std::vector<uint32_t> g_devSettable;  // rates the Settings page may offer for it
 std::string g_devRateNote;            // why the rate chosen in Settings is not playing (empty: it is)
+// Windows sound (1.2.2): the buffers Windows shares on the device (0: not known),
+// whether Hovercraft Audio has it alone now, and why not when that was asked.
+uint32_t g_devSharedMin = 0, g_devSharedMax = 0, g_devAloneMin = 0;
+bool g_devAlone = false;
+std::string g_devAloneNote;
 std::atomic<bool> g_panel{false};  // open the device's own settings window
 // For the window: the router's share of the computer's CPU, and how much of a
 // period the slowest cycle of the last second took (waiting for the apps
@@ -316,6 +321,7 @@ std::atomic<bool> g_panel{false};  // open the device's own settings window
 std::atomic<int64_t> g_cycleMaxTicks{0}, g_periodTicks{0};
 std::atomic<float> g_cpuPct{0.0f}, g_loadPct{0.0f};
 std::atomic<uint64_t> g_openedAt{0};  // GetTickCount64 when the device last started
+std::atomic<uint32_t> g_aloneLost{0}; // periods lost in the last 10 s while the device is held alone
 
 std::wstring Wide(const std::string& s) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
@@ -340,6 +346,9 @@ void SaveDevice() {
         if (g_opt.device != "null")
             text += "rate=" + std::to_string(g_opt.cfg.chosenRate) +
                     "\nframes=" + std::to_string(g_opt.cfg.forceFrames ? g_opt.cfg.frames : 0) + "\n";
+        // Windows sound for Hovercraft Audio alone (a buffer smaller than Windows
+        // shares, chosen in Settings; 1.2.2). The line is there only then.
+        if (g_opt.device == "wasapi" && g_opt.cfg.mode != "shared") text += "exclusive=1\n";
         // The test clock's own settings too, so an app playing straight to it
         // (no router running) gets the same clock (dev builds, the tests).
         if (g_opt.device == "null")
@@ -411,6 +420,9 @@ void LoadDevice() {
                 g_opt.cfg.frames = c.frames;
                 g_opt.cfg.forceFrames = true;
             }
+            // ...and the device for Hovercraft Audio alone, with that buffer
+            // (Windows sound only; it plays shared when Windows does not give it).
+            if (ar::WasapiAlone(c)) g_opt.cfg.mode = "auto";
         }
         if (c.found && c.kind == "null") {
             // The test clock (dev builds only: the parser takes kind=null nowhere else).
@@ -479,6 +491,7 @@ void ChooseDevice(const std::string& kind, const std::wstring& asioName, const c
         // A new device runs at its own buffer until someone asks otherwise
         // (and always at its own rate).
         g_opt.cfg.forceFrames = false;
+        g_opt.cfg.mode = "shared";  // ...and shared with other programs (1.2.2)
     }
     Log("%s", DeviceChosenLine(where, kind, Narrow(asioName), wasKind, Narrow(wasAsio)).c_str());
     SaveDevice();
@@ -1322,6 +1335,11 @@ void ClockThread() {
             g_devRates = dev->Rates();
             g_devSettable = dev->SettableRates();
             g_devRateNote = dev->RateNote();
+            g_devSharedMin = dev->SharedMinFrames();
+            g_devSharedMax = dev->SharedMaxFrames();
+            g_devAloneMin = dev->AloneMinFrames();
+            g_devAlone = dev->Alone();
+            g_devAloneNote = dev->AloneNote();
         }
         const bool changed = g_hdr->sampleRate.load() != dev->Rate() || g_hdr->bufferFrames.load() != dev->Frames();
         g_hdr->sampleRate.store(dev->Rate());
@@ -1413,6 +1431,8 @@ void HousekeepingThread() {
     // Problems for the log: lost periods and late apps, at most one report
     // every 10 s (the first one at once).
     uint64_t lastGlitch = g_hdr->deviceGlitches.load(), pendingGlitch = 0;
+    ar::AloneLost aloneLost;  // the same, second by second, while the device is held alone
+    uint64_t countedOpen = g_openedAt.load();
     uint64_t lastLate[kMaxClients] = {}, pendingLate[kMaxClients] = {};
     uint32_t latePid[kMaxClients] = {};
     uint32_t askedSaid[kMaxClients] = {}, askedPid[kMaxClients] = {};  // the asked rate the log told, for whom
@@ -1429,9 +1449,29 @@ void HousekeepingThread() {
         if (wall - lastWall >= 1000) {
             const uint64_t g = g_hdr->deviceGlitches.load();
             // Right after the device (re)starts some wake-ups come late on their own: not a problem.
-            const bool settled = g_hdr->streaming.load() && wall - g_openedAt.load() > 3000;
-            if (g >= lastGlitch && settled) pendingGlitch += g - lastGlitch;
+            const uint64_t openedAt = g_openedAt.load();
+            const bool settled = g_hdr->streaming.load() && wall - openedAt > 3000;
+            if (openedAt != countedOpen) {
+                // The sound started again (another buffer, rate or device): what
+                // was lost before and not yet told belongs to the old one, and
+                // was told as lost at the new one (2026-12-29: "186 periods lost
+                // at 480 frames" right after going back from 384).
+                countedOpen = openedAt;
+                pendingGlitch = 0;
+                aloneLost.Clear();
+            }
+            const uint64_t lostNow = g >= lastGlitch && settled ? g - lastGlitch : 0;
+            pendingGlitch += lostNow;
             lastGlitch = g;
+            {
+                bool alone;
+                {
+                    std::lock_guard<std::mutex> lock(g_devInfoMutex);
+                    alone = g_devAlone;
+                }
+                if (!alone) aloneLost.Clear();
+                g_aloneLost.store(alone ? aloneLost.Add(lostNow) : 0);
+            }
             for (int s = 0; s < kMaxClients; ++s) {
                 ClientSlot& sl = Slot(s);
                 const uint32_t pid = sl.pid.load();
@@ -1748,10 +1788,10 @@ void SoundThread() {
 std::string Status() {
     std::ostringstream o;
     o << "router pid=" << GetCurrentProcessId() << " state=\"" << Narrow(g_opt.stateDir) << "\"\n";
-    std::string chosenKind, devError, rateNote;
+    std::string chosenKind, devError, rateNote, aloneNote;
     std::wstring chosenAsio;
-    uint32_t fmin, fmax, chosenRate, chosenFrames;
-    bool capture;
+    uint32_t fmin, fmax, chosenRate, chosenFrames, sharedMin, sharedMax, aloneMin;
+    bool capture, aloneChosen, aloneNow;
     std::vector<uint32_t> settable;
     {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
@@ -1760,9 +1800,15 @@ std::string Status() {
         chosenRate = g_opt.cfg.chosenRate;
         chosenFrames = g_opt.cfg.forceFrames ? g_opt.cfg.frames : 0;
         capture = g_opt.cfg.capture;
+        aloneChosen = g_opt.device == "wasapi" && g_opt.cfg.mode != "shared";
     }
     {
         std::lock_guard<std::mutex> lock(g_devInfoMutex);
+        sharedMin = g_devSharedMin;
+        sharedMax = g_devSharedMax;
+        aloneMin = g_devAloneMin;
+        aloneNow = g_devAlone;
+        aloneNote = g_devAloneNote;
         devError = g_deviceError;
         fmin = g_devMinFrames;
         fmax = g_devMaxFrames;
@@ -1787,7 +1833,13 @@ std::string Status() {
     for (char& ch : rateNote)
         if (ch == '"') ch = '\'';
     o << "settings rate=" << chosenRate << " frames=" << chosenFrames << " capture=" << (capture ? 1 : 0)
-      << " rates=\"" << offer << "\" note=\"" << rateNote << "\"\n";
+      << " rates=\"" << offer << "\" note=\"" << rateNote << "\""
+      // Windows sound (1.2.2): alone = a buffer smaller than Windows shares was
+      // chosen (the device for Hovercraft Audio alone); smin..smax = the buffers
+      // Windows shares; alonenow = it has the device alone; alonelost = periods
+      // lost in the last 10 s while it has; alonenote = why not.
+      << AloneFields(aloneChosen, sharedMin, sharedMax, aloneMin, aloneNow, aloneNote, aloneNow ? g_aloneLost.load() : 0)
+      << "\n";
     for (int s = 0; s < kMaxClients; ++s) {
         ClientSlot& sl = Slot(s);
         const uint32_t st = sl.state.load();
@@ -2044,7 +2096,7 @@ std::string Handle(const std::string& request) {
         std::string kv;
         bool save = false;
         uint32_t rateNow = 0, framesNow = 0;
-        bool micNow = false;
+        bool micNow = false, aloneNowChosen = false;
         {
         std::lock_guard<std::mutex> lock(g_cfgMutex);
         // All checked first: a bad one changes nothing at all.
@@ -2058,6 +2110,7 @@ std::string Handle(const std::string& request) {
                 if (k == "rate" && !(v == 0 || (v >= 8000 && v <= 384000))) return "error no such rate: " + kv + "\n";
                 if (k == "frames" && !(v == 0 || (v >= 16 && v <= static_cast<long>(kMaxFrames))))
                     return "error a buffer is 16 to " + std::to_string(kMaxFrames) + " frames\n";
+                if (k == "mode" && !ModeKnown(kv.substr(eq + 1))) return "error mode is shared, auto or exclusive: " + kv + "\n";
             }
         }
         while (in >> kv) {
@@ -2085,17 +2138,24 @@ std::string Handle(const std::string& request) {
             else if (k == "capture") {
                 g_opt.cfg.capture = v != 0;
                 save = true;
-            } else if (k == "mode") g_opt.cfg.mode = kv.substr(eq + 1);
+            } else if (k == "mode") {
+                // Windows sound: shared, or the device for Hovercraft Audio alone
+                // ("auto": shared when Windows does not give it). Kept in device.txt
+                // from 1.2.2 (it was lost at the next start, and left no line).
+                g_opt.cfg.mode = kv.substr(eq + 1);
+                save = true;
+            }
             else return "error bad " + kv + "\n";
         }
         rateNow = g_opt.device == "null" ? g_opt.cfg.rate : g_opt.cfg.chosenRate;
         framesNow = g_opt.cfg.forceFrames ? g_opt.cfg.frames : 0;
         micNow = g_opt.cfg.capture;
+        aloneNowChosen = g_opt.device == "wasapi" && g_opt.cfg.mode != "shared";
         }
         // Said as chosen: a new rate or buffer restarts every app, and the log
         // did not tell who had asked for it (audit of 1.2.0, DOC-4).
         if (save) {
-            Log("%s", SettingsChosenLine(rateNow, framesNow, micNow).c_str());
+            Log("%s", SettingsChosenLine(rateNow, framesNow, micNow, aloneNowChosen).c_str());
             SaveDevice();
         }
         g_reopen.store(true);

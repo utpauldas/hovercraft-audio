@@ -1251,6 +1251,15 @@ struct ChosenSettings {
     bool capture = false;
     std::vector<int> rates;  // the rates it may offer for this device
     std::string note;        // why the chosen rate is not the one playing
+    // Windows sound (1.2.2): a buffer for Hovercraft Audio alone is chosen; the
+    // buffers Windows shares on the device (0: an older router, or not known);
+    // whether it has the device alone now; why Windows did not give it alone.
+    bool alone = false;
+    int smin = 0, smax = 0;
+    int amin = 0;            // the smallest buffer the device runs at when held alone (0: not known)
+    bool aloneNow = false;
+    int aloneLost = 0;       // periods lost in the last 10 seconds while it has the device alone
+    std::string aloneNote;
 };
 
 inline bool SettingsLine(const std::string& line, ChosenSettings& c) {
@@ -1270,17 +1279,28 @@ inline bool SettingsLine(const std::string& line, ChosenSettings& c) {
         at = comma + 1;
     }
     c.note = Field(line, "note");
+    c.alone = Field(line, "alone") == "1";
+    c.smin = std::atoi(Field(line, "smin").c_str());
+    c.smax = std::atoi(Field(line, "smax").c_str());
+    c.amin = std::atoi(Field(line, "amin").c_str());
+    c.aloneNow = Field(line, "alonenow") == "1";
+    c.aloneLost = std::atoi(Field(line, "alonelost").c_str());
+    c.aloneNote = Field(line, "alonenote");
     return true;
 }
 
 // The one "config" command Save sends: only what changed ("" when nothing
 // did). The microphone is Windows sound's only (an interface's inputs are
 // always there).
-inline std::string SettingsCommand(const ChosenSettings& now, int rate, int frames, bool capture, bool windowsSound) {
+// alone (Windows sound, 1.2.2): the buffer chosen needs the device for
+// Hovercraft Audio alone ("mode=auto": shared when Windows does not give it).
+inline std::string SettingsCommand(const ChosenSettings& now, int rate, int frames, bool capture, bool windowsSound,
+                                   bool alone = false) {
     std::string c;
     if (rate != now.rate) c += " rate=" + std::to_string(rate);
     if (frames != now.frames) c += " frames=" + std::to_string(frames);
     if (windowsSound && capture != now.capture) c += std::string(" capture=") + (capture ? "1" : "0");
+    if (windowsSound && alone != now.alone) c += std::string(" mode=") + (alone ? "auto" : "shared");
     return c.empty() ? c : "config" + c;
 }
 
@@ -1290,6 +1310,142 @@ inline std::string FramesText(int frames, int rate) {
     if (rate > 0) std::snprintf(t, sizeof t, "%d frames (%.1f ms)", frames, 1000.0 * frames / rate);
     else std::snprintf(t, sizeof t, "%d frames", frames);
     return t;
+}
+
+// ---------------------------------------------------------------------------
+// Smaller buffers on Windows sound (1.2.2; owner, 2026-12-28, after a review:
+// "the lowest buffer was 480 ... while Windows Audio goes down much more").
+// Shared with other programs, Windows gives a built-in chip one buffer, most
+// often 480 frames. Smaller ones need the device for Hovercraft Audio alone
+// (Windows' exclusive mode): no other program plays on it then, which is the
+// very thing sharing was chosen for (owner, 2026-12-10). So the Buffer list
+// marks the shared sizes with a tick, offers the smaller ones below them, and
+// asks before one is taken, saying what it costs.
+
+// What a size in the Buffer list is on the device chosen:
+//   No      not possible here: left out
+//   Plain   an interface's (ASIO) size: no tick, nothing to warn of
+//   Shared  Windows shares the device at it: a tick
+//   Alone   smaller than Windows shares: the device for Hovercraft Audio alone
+// fmin..fmax: the sizes the device allows as opened now (0: any); smin..smax:
+// the sizes Windows shares (0: a router older than 1.2.2, which has no way to
+// keep the device alone: the list is then as it was).
+// amin: the smallest size the device runs at when held alone (0: not known);
+// smaller ones are left out (asked for, they became that one: a laptop's
+// Realtek chip took 144 frames for 128, 96 and 64).
+enum class BufferKind { No, Plain, Shared, Alone };
+inline BufferKind BufferKindOf(int frames, bool asio, int fmin, int fmax, int smin, int smax, int amin = 0) {
+    if (asio) return fmax && (frames < fmin || frames > fmax) ? BufferKind::No : BufferKind::Plain;
+    const int lo = smin ? smin : fmin, hi = smin ? smax : fmax;
+    if (!hi) return BufferKind::Shared;  // not known: every size, Windows rounds it
+    if (frames > hi) return BufferKind::No;
+    if (frames >= lo) return BufferKind::Shared;
+    if (!smin || (amin && frames < amin)) return BufferKind::No;
+    return BufferKind::Alone;
+}
+
+// The sizes the Buffer list goes through, smallest first: the usual ones, and
+// the device's own smallest when held alone if that is none of them (3 ms is
+// 144 frames at 48 kHz, 133 at 44.1 kHz).
+inline std::vector<int> BufferSizes(int smin, int amin) {
+    std::vector<int> sizes = {64, 96, 128, 144, 192, 256, 384, 480, 512, 1024, 2048};
+    if (smin > 0 && amin > 0 && amin < smin && std::find(sizes.begin(), sizes.end(), amin) == sizes.end()) {
+        sizes.push_back(amin);
+        std::sort(sizes.begin(), sizes.end());
+    }
+    return sizes;
+}
+
+// The Buffer field's own text: the size, and that it is for Hovercraft Audio alone.
+inline std::string BufferText(int frames, int rate, bool alone) {
+    return FramesText(frames, rate) + (alone ? ", alone" : "");
+}
+
+// The warning shown before a size that needs the device alone is taken.
+inline std::string AloneWarning(int frames, int rate, int smin) {
+    return "Windows shares this sound device with other programs down to " + FramesText(smin, rate) + ".\n\n" +
+           "At " + FramesText(frames, rate) + " Hovercraft Audio takes the device for itself alone:\n" +
+           "other programs (your browser, a video, Windows' own sounds) are silent on it,\n" +
+           "and an app's own sound cannot come in as a box (App sound).\n" +
+           "The apps on Hovercraft Audio play together as before.\n\n" +
+           "A buffer with a tick shares the device again.";
+}
+
+// Under the Buffer field: what the sizes mean on this device.
+inline std::string BufferHint(bool asio, int fmin, int fmax, int smin, int smax, int rate) {
+    if (asio)
+        return "Frames per buffer for every app; the interface may round it. Smaller: less delay; larger: safer "
+               "against clicks.";
+    if (smin > 0) {
+        const std::string shared = smin == smax ? FramesText(smin, rate) + " only"
+                                                : FramesText(smin, rate) + " and larger";
+        return "With a tick, Windows shares the device and other programs keep their sound: here " + shared +
+               ". A smaller buffer is less delay, and takes the device for Hovercraft Audio alone.";
+    }
+    if (fmin > 0 && fmin == fmax)
+        return "On this device Windows gives " + FramesText(fmin, rate) +
+               " only: a bigger or smaller buffer needs an interface's own ASIO driver.";
+    return "Frames per buffer for every app; Windows may round it. Smaller: less delay; larger: safer against clicks.";
+}
+
+// Held alone, a device does not always keep time at the small buffers it
+// offers (the studio's interface through its Windows driver, 2026-12-29: at
+// 144, 256 and 384 frames hundreds of periods lost every 10 seconds; a
+// laptop's own chip: none, or one in minutes). From this many periods lost in
+// the last 10 seconds (one a second) the Settings say that the buffer does not
+// work on this device.
+constexpr int kAloneLostMany = 10;
+inline bool AloneLosing(const ChosenSettings& c) { return c.alone && c.aloneNow && c.aloneLost >= kAloneLostMany; }
+
+// Under that, once saved: what came of a buffer for Hovercraft Audio alone.
+// warn: Windows did not give the device (it plays shared), with what to do
+// (again: "Try again" helps); or it has the device and loses periods at this
+// buffer all the time.
+struct AloneSaid {
+    std::string text;
+    bool warn = false;
+    bool again = false;
+};
+inline AloneSaid AloneLine(const ChosenSettings& c, int framesNow, int rateNow) {
+    AloneSaid said;
+    if (!c.alone) return said;
+    if (c.aloneNow) {
+        if (AloneLosing(c)) {
+            said.warn = true;
+            said.text = "This sound device does not keep time at " + FramesText(framesNow, rateNow) + ": " +
+                        std::to_string(c.aloneLost) + " periods lost in the last 10 seconds, and each one is a click in "
+                        "the sound. Choose a bigger buffer. If every buffer without a tick does this here, this device "
+                        "has no smaller one that works: take the one with a tick.";
+            return said;
+        }
+        said.text = "Hovercraft Audio has the sound device for itself: other programs are silent on it. A buffer with a "
+                    "tick shares it again.";
+        if (c.frames > 0 && framesNow > 0 && framesNow != c.frames)
+            said.text += " The device took " + FramesText(framesNow, rateNow) + ", the nearest it has to " +
+                         std::to_string(c.frames) + ".";
+        return said;
+    }
+    if (c.aloneNote.empty()) return said;  // (not opened yet: nothing to say)
+    said.warn = true;
+    said.again = true;
+    const std::string& n = c.aloneNote;
+    const bool off = n.find("turned off in Windows") != std::string::npos;
+    const bool held = n.find("held by another program") != std::string::npos;
+    const bool rate = n.find("does not take") != std::string::npos;
+    const std::string why = off ? "that is turned off in Windows' sound settings"
+                          : held ? "another program holds the device"
+                          : rate ? "the device does not take this sample rate that way" : n;
+    said.text = "Windows did not give Hovercraft Audio the device alone (" + why + "): it plays shared, at " +
+                FramesText(framesNow, rateNow) + ".";
+    if (off)
+        said.text += " To allow it: Windows' Sound settings > More sound settings > your device > Properties > Advanced > "
+                     "tick \"Allow applications to take exclusive control of this device\", then press \"Try again\" "
+                     "here.";
+    else if (held)
+        said.text += " Close the program that holds it, then press \"Try again\" here.";
+    else if (rate)
+        said.text += " Choose \"Windows' own\" sample rate and Save.";
+    return said;
 }
 
 

@@ -196,6 +196,7 @@ Hovercraft Audio is not running or did not answer; 64: no command was given.
 | `config frames=128` | The buffer, 16 to 4096 frames; `frames=0` is the device's own. |
 | `config rate=48000` | The sample rate; `rate=0` is the device's own. |
 | `config capture=0\|1` | The computer's microphone into the apps' inputs, on Windows sound. |
+| `config mode=auto\|shared` | Windows sound: `auto` takes the device for Hovercraft Audio alone when the buffer asked for is smaller than Windows shares (other programs are silent on it then; shared when Windows does not give it), `shared` shares it again. The window's Settings send it with the buffer (`config frames=144 mode=auto`). |
 | `sounds` | The apps that have sound in Windows now (what `capture add` can take). |
 | `capture` | The apps whose own sound is a box. |
 | `capture add <program>` | An app's own sound becomes a box (`capture add chrome`). |

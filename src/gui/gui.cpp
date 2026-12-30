@@ -866,7 +866,11 @@ struct Ui {
         bool editing = false;
         int rate = 0, frames = 0;
         bool capture = false, autostart = false;
+        bool alone = false;  // Windows sound: the buffer chosen needs the device for Hovercraft Audio alone (1.2.2)
     } draft;
+    // A buffer smaller than Windows shares was picked in Settings: asked about
+    // first (askAlone: this frame's pick; pendingAlone: the one the question is about).
+    int askAlone = 0, pendingAlone = 0;
     bool problemsOnly = false;
 
     // Starting the router (as the window opens, or by "Start Hovercraft Audio"):
@@ -3081,8 +3085,9 @@ void Toolbar(Ui& ui) {
         }
     }
     char info[400];
-    std::snprintf(info, sizeof info, " %s \xC2\xB7 %d Hz \xC2\xB7 %d frames (%.1f ms)", s.device.empty() ? "(none)" : s.device.c_str(),
-                  s.rate, s.frames, ms);
+    // (1.2.2: said when Hovercraft Audio has Windows' sound device for itself alone.)
+    std::snprintf(info, sizeof info, " %s \xC2\xB7 %d Hz \xC2\xB7 %d frames (%.1f ms)%s", s.device.empty() ? "(none)" : s.device.c_str(),
+                  s.rate, s.frames, ms, s.chosen.aloneNow ? " \xC2\xB7 for Hovercraft Audio alone" : "");
     SameLineIfRoom(TextW(info));
     ImGui::AlignTextToFramePadding();
     ImGui::TextColored(Col(t.label), "%s", info);
@@ -3535,6 +3540,7 @@ void SettingsPanel(Ui& ui) {
         d.rate = s.chosen.rate;
         d.frames = s.chosen.frames;
         d.capture = s.chosen.capture;
+        d.alone = s.chosen.alone;
         d.autostart = s.autostart == 1;
     }
     const float labelW = 170.0f * ui.dpi, fieldW = 300.0f * ui.dpi;
@@ -3577,32 +3583,87 @@ void SettingsPanel(Ui& ui) {
         ImGui::Spacing();
     }
 
-    // The buffer.
-    static const int kFrames[] = {64, 96, 128, 144, 192, 256, 384, 480, 512, 1024, 2048};
+    // The buffer. On Windows sound (1.2.2; owner, 2026-12-28, after a review:
+    // "the lowest buffer was 480"): the sizes Windows shares with other programs
+    // carry a tick; smaller ones take the device for Hovercraft Audio alone and
+    // are asked about first, with what that costs (gui_logic.h BufferKindOf).
+    // Not while Windows sound only stands in for an interface that is away.
     label("Buffer");
     const int shownRate = d.rate ? d.rate : s.rate;
+    const int smin = s.kind == "wasapi" ? s.chosen.smin : 0, smax = s.kind == "wasapi" ? s.chosen.smax : 0;
+    const int amin = s.kind == "wasapi" ? s.chosen.amin : 0;
+    auto kindOf = [&](int f) { return ar::gui::BufferKindOf(f, asio, s.fmin, s.fmax, smin, smax, amin); };
     const std::string ownFrames = asio ? "The interface's own" : "The smallest Windows gives";
-    const std::string framesText = d.frames ? ar::gui::FramesText(d.frames, shownRate) : ownFrames;
+    const std::string framesText =
+        d.frames ? ar::gui::BufferText(d.frames, shownRate, d.alone && kindOf(d.frames) == ar::gui::BufferKind::Alone)
+                 : ownFrames;
+    // A tick at the row's right end: Windows shares the device at this size.
+    auto tick = [&]() {
+        const ImVec2 a = ImGui::GetItemRectMin(), z = ImGui::GetItemRectMax();
+        const float h = z.y - a.y, u = h * 0.16f, x = z.x - h * 0.9f, y = a.y + h * 0.5f;
+        const ImVec2 pts[3] = {ImVec2(x - 2.0f * u, y), ImVec2(x - 0.6f * u, y + 1.4f * u), ImVec2(x + 2.2f * u, y - 1.6f * u)};
+        ImGui::GetWindowDrawList()->AddPolyline(pts, 3, U32(t.lit), 0, std::max(1.5f, 1.6f * ui.dpi));
+    };
     ImGui::SetNextItemWidth(fieldW);
     if (ImGui::BeginCombo("##frames", framesText.c_str())) {
-        if (ImGui::Selectable(ownFrames.c_str(), d.frames == 0)) d.frames = 0;
-        for (int f : kFrames) {
-            if (s.fmax && (f < s.fmin || f > s.fmax)) continue;  // not possible on this device
-            const std::string l = ar::gui::FramesText(f, shownRate);
-            if (ImGui::Selectable(l.c_str(), d.frames == f)) d.frames = f;
+        if (ImGui::Selectable(ownFrames.c_str(), d.frames == 0)) {
+            d.frames = 0;
+            d.alone = false;
+        }
+        if (!asio) tick();
+        for (int f : ar::gui::BufferSizes(smin, amin)) {
+            const ar::gui::BufferKind kind = kindOf(f);
+            if (kind == ar::gui::BufferKind::No) continue;  // not possible on this device
+            const bool aloneSize = kind == ar::gui::BufferKind::Alone;
+            const std::string l = ar::gui::BufferText(f, shownRate, aloneSize);
+            if (ImGui::Selectable(l.c_str(), d.frames == f)) {
+                if (!aloneSize) {
+                    d.frames = f;
+                    d.alone = false;
+                } else if (!(d.alone && d.frames == f)) {
+                    ui.askAlone = f;  // asked first (below, outside this list)
+                }
+            }
+            if (kind == ar::gui::BufferKind::Shared) tick();
         }
         ImGui::EndCombo();
     }
-    if (!asio && s.fmin > 0 && s.fmin == s.fmax) {
-        // Windows gives one size alone here (most built-in chips: 480 frames).
-        const std::string only = "On this device Windows gives " + ar::gui::FramesText(s.fmin, s.rate) +
-                                 " only: a bigger or smaller buffer needs an interface's own ASIO driver.";
-        hint(only.c_str());
-    } else {
-        hint(asio ? "Frames per buffer for every app; the interface may round it. Smaller: less delay; larger: safer "
-                    "against clicks."
-                  : "Frames per buffer for every app; Windows may round it. Smaller: less delay; larger: safer "
-                    "against clicks.");
+    if (ui.askAlone) {
+        ui.pendingAlone = ui.askAlone;
+        ui.askAlone = 0;
+        ImGui::OpenPopup("A smaller buffer");
+    }
+    if (ImGui::BeginPopupModal("A smaller buffer", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted(ar::gui::AloneWarning(ui.pendingAlone, shownRate, smin).c_str());
+        ImGui::Spacing();
+        if (Pill("Use this buffer", true, nullptr)) {
+            d.frames = ui.pendingAlone;
+            d.alone = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (Pill("Cancel", false, nullptr) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    hint(ar::gui::BufferHint(asio, s.fmin, s.fmax, smin, smax, s.rate).c_str());
+    if (!asio) {
+        // What came of a buffer for Hovercraft Audio alone, once saved.
+        const ar::gui::AloneSaid said = ar::gui::AloneLine(s.chosen, s.frames, s.rate);
+        if (!said.text.empty()) {
+            ImGui::SetCursorPosX(labelW);
+            ImGui::PushTextWrapPos(labelW + 440.0f * ui.dpi);
+            ImGui::TextColored(Col(said.warn ? Amber() : t.hint), "%s", said.text.c_str());
+            ImGui::PopTextWrapPos();
+            if (said.again) {
+                ImGui::SetCursorPosX(labelW);
+                if (Pill("Try again", false, "Ask Windows for the device again, with the buffer chosen.")) {
+                    const std::string r = Call("config mode=auto");
+                    ui.message = r.rfind("ok", 0) == 0 ? "Asked Windows again: the sound restarts for a moment."
+                                                       : ar::gui::ReplyProblem("Settings", r);
+                }
+            }
+            ImGui::Spacing();
+        }
     }
 
     // The microphone (Windows sound only).
@@ -3630,7 +3691,7 @@ void SettingsPanel(Ui& ui) {
     }
 
     const bool autostartChanged = s.autostart >= 0 && d.autostart != (s.autostart == 1);
-    const std::string cmd = ar::gui::SettingsCommand(s.chosen, d.rate, d.frames, d.capture, !asio);
+    const std::string cmd = ar::gui::SettingsCommand(s.chosen, d.rate, d.frames, d.capture, !asio, d.alone);
     const bool changed = !cmd.empty() || autostartChanged;
     d.editing = changed;
     ImGui::Spacing();
@@ -3646,6 +3707,11 @@ void SettingsPanel(Ui& ui) {
                 s.chosen.rate = d.rate;  // (shown until the router's next word)
                 s.chosen.frames = d.frames;
                 if (!asio) s.chosen.capture = d.capture;
+                if (!asio && s.chosen.alone != d.alone) {
+                    s.chosen.alone = d.alone;
+                    s.chosen.aloneNow = false;  // (not known until the router's next word)
+                    s.chosen.aloneNote.clear();
+                }
             } else {
                 ok = false;
                 msg = ar::gui::ReplyProblem("Settings", r);
@@ -3670,7 +3736,8 @@ void SettingsPanel(Ui& ui) {
     ImGui::Spacing();
     ImGui::SetCursorPosX(labelW);
     const std::string now = "Playing now: " + std::to_string(s.rate) + " Hz, " + ar::gui::FramesText(s.frames, s.rate) +
-                            (s.device.empty() ? std::string() : ", on " + s.device);
+                            (s.device.empty() ? std::string() : ", on " + s.device) +
+                            (s.chosen.aloneNow ? ", for Hovercraft Audio alone" : "");
     ImGui::TextColored(Col(t.hint), "%s", now.c_str());
     if (!ui.message.empty()) {
         ImGui::SetCursorPosX(labelW);

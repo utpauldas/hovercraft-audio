@@ -273,8 +273,10 @@ inline std::string MergeDeviceText(const std::string& was, const std::string& ki
     }
     const bool sameDevice = oldKind == kind && (kind != "asio" || oldName == name);
     std::string text = "kind=" + kind + "\nname=" + name + "\ncapture=" + (capture ? "1" : "0") + "\n";
+    // (1.2.2: with the buffer goes "the device for Hovercraft Audio alone",
+    // exclusive=1, which belongs to a buffer of that Windows sound device.)
     for (const std::string& line : rest)
-        if (sameDevice || line.rfind("frames=", 0) != 0) text += line + "\n";
+        if (sameDevice || (line.rfind("frames=", 0) != 0 && line.rfind("exclusive=", 0) != 0)) text += line + "\n";
     return text;
 }
 

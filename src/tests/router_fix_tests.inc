@@ -328,6 +328,50 @@
               "settings chosen in the window or by a command: rate 44100 Hz, buffer 128 frames, microphone on");
         CHECK(ar::SettingsChosenLine(0, 0, false) ==
               "settings chosen in the window or by a command: the device's own rate, the device's own buffer, microphone off");
+        // 1.2.2: a buffer for Hovercraft Audio alone is said too (and only then).
+        CHECK(ar::SettingsChosenLine(0, 128, true, true) ==
+              "settings chosen in the window or by a command: the device's own rate, buffer 128 frames, microphone on, "
+              "the device for Hovercraft Audio alone (other programs are silent on it)");
+        CHECK(ar::SettingsChosenLine(44100, 128, true, false) == ar::SettingsChosenLine(44100, 128, true));
+    }
+
+    // 1.2.2 (owner, 2026-12-28, after a review: "the lowest buffer was 480"):
+    // Windows sound for Hovercraft Audio alone. The way was there only as a
+    // hidden "config mode=", was lost at the next start, and the window knew
+    // nothing of it. Now: the ways "config mode=" takes, what the status says of
+    // it, and device.txt keeping it (exclusive=1 beside kind=wasapi).
+    {
+        CHECK(ar::ModeKnown("shared") && ar::ModeKnown("auto") && ar::ModeKnown("exclusive"));
+        CHECK(!ar::ModeKnown("") && !ar::ModeKnown("Shared") && !ar::ModeKnown("alone"));
+        CHECK(ar::AloneFields(false, 480, 480, 144, false, "") == " alone=0 smin=480 smax=480 amin=144 alonenow=0 alonenote=\"\" alonelost=0");
+        CHECK(ar::AloneFields(true, 128, 480, 0, true, "") == " alone=1 smin=128 smax=480 amin=0 alonenow=1 alonenote=\"\" alonelost=0");
+        // The periods lost while it has the device alone: last, after the older fields.
+        CHECK(ar::AloneFields(true, 480, 480, 144, true, "", 1684) == " alone=1 smin=480 smax=480 amin=144 alonenow=1 alonenote=\"\" alonelost=1684");
+        {
+            // Counted second by second, the last 10 seconds (the studio's interface
+            // through its Windows driver, 2026-12-29: 168 a second at 144 frames).
+            ar::AloneLost lost;
+            CHECK(lost.Add(0) == 0);
+            CHECK(lost.Add(168) == 168);
+            for (int i = 0; i < 8; ++i) lost.Add(168);
+            CHECK(lost.Add(168) == 1680);  // ten seconds full
+            CHECK(lost.Add(0) == 1512);    // the oldest second goes out
+            for (int i = 0; i < 9; ++i) lost.Add(0);
+            CHECK(lost.Add(0) == 0);       // ten clean seconds: nothing left
+            lost.Add(5);
+            lost.Clear();                  // the sound started again: the old buffer's losses are gone
+            CHECK(lost.Add(1) == 1);
+            CHECK(lost.Add(5000000) == 1000001);  // a wild number does not run over
+        }
+        // A quote in the reason would end the field early: it becomes '.
+        CHECK(ar::AloneFields(true, 480, 480, 144, false, "\"Speakers\": exclusive mode is turned off") ==
+              " alone=1 smin=480 smax=480 amin=144 alonenow=0 alonenote=\"'Speakers': exclusive mode is turned off\" alonelost=0");
+        // device.txt: only Windows sound, only when the file says so.
+        CHECK(ar::WasapiAlone(ar::ParseDeviceFile("kind=wasapi\nname=\ncapture=1\nrate=0\nframes=128\nexclusive=1\n")));
+        CHECK(!ar::WasapiAlone(ar::ParseDeviceFile("kind=wasapi\nname=\ncapture=1\nrate=0\nframes=128\n")));
+        CHECK(!ar::WasapiAlone(ar::ParseDeviceFile("kind=wasapi\nframes=128\nexclusive=0\n")));
+        CHECK(!ar::WasapiAlone(ar::ParseDeviceFile("kind=asio\nname=Focusrite USB ASIO\nframes=128\nexclusive=1\n")));
+        CHECK(!ar::WasapiAlone(ar::ParseDeviceFile("exclusive=1\n")));  // no device named
     }
 
     // DOC-5: an app's leaving is said as plainly as its arrival, once each.
